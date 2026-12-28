@@ -2,7 +2,7 @@
 
 用法（Windows）：
   set PYTHONIOENCODING=utf-8
-  .venv\\Scripts\\python.exe tools\\test_library.py
+  C:\\Users\\Administrator\\.local\\share\\dsh-music\\venv\\Scripts\\python.exe tools\\test_library.py
 
 会在临时目录里造几个 wav，走一遍 加库 → 扫描 → 搜索 → 标签/评分 → 重复 → 导出 → 进工程。
 """

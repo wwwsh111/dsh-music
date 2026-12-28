@@ -1,0 +1,35 @@
+{
+  "id": "synthwave-neon",
+  "title": "霓虹夜行 Synthwave",
+  "description": "80 年代复古未来 synthwave：赛博、霓虹与午夜城市",
+  "tags": [
+    "synthwave",
+    "赛博",
+    "霓虹",
+    "复古未来",
+    "夜行"
+  ],
+  "text": "写一首关于霓虹夜行的歌，复古未来 synthwave，速度 100，F#m，4/4拍，40小节。要赛博、迷幻，像80年代的霓虹夜行，开着跑车穿过午夜的城市。合成器铺底要厚，带点怀旧和孤独感，鼓机干净有力。",
+  "brief": {
+    "genre": "synthwave",
+    "bpm": 100,
+    "key": "F#m",
+    "meter": "4/4",
+    "bars": 40,
+    "modifiers": [
+      "复古",
+      "怀旧",
+      "孤独",
+      "夜晚",
+      "城市",
+      "霓虹",
+      "赛博",
+      "迷幻"
+    ],
+    "theme": "霓虹夜行",
+    "language": "zh",
+    "voice": "feiyu",
+    "vocalStyle": "cute",
+    "notes": "合成器铺底厚实，鼓机干净；霓虹夜行氛围。"
+  }
+}

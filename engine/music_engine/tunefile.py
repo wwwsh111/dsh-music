@@ -23,6 +23,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from . import vocalparams
 from .project import load_project
 from .util import ensure_dir, jdump
 
@@ -54,6 +55,14 @@ def _bpm_of(base):
     return float(project.get("tempo") or project.get("bpm") or 120.0)
 
 
+def _project_meter(base):
+    """工程拍号，.svp 的 time.meter 要跟它一致，不然 Sharp 里小节线错位。"""
+    try:
+        return (load_project(base) or {}).get("meter") or "4/4"
+    except Exception:
+        return "4/4"
+
+
 # ---------------------------------------------------------------- 导出
 
 def _pitch_delta_points(base, bpm, origin_sec):
@@ -78,8 +87,20 @@ def _pitch_delta_points(base, bpm, origin_sec):
     return pts
 
 
-def export_svp(project_path, out=None):
-    """写 Synthesizer V 工程（.svp）。音高用真实音高，不搬别人的常量基频写法。"""
+def export_svp(project_path, out=None, destination=None, filename=None,
+               sample_rate=48000, bit_depth=24, render=True, params=None):
+    """写 Synthesizer V 工程（.svp）。音高用真实音高，不搬别人的常量基频写法。
+
+    destination/filename 会写进 renderConfig，Sharp 打开后渲染面板里就是填好的；
+    render=True 时把音轨标成可渲染（SynthV 里叫「包含在渲染中」），否则导出的工程
+    点了「导出为文件」会得到空音频。
+
+    params="auto" 时再写一版**调教基线**：按段落角色给 tension / loudness /
+    breathiness / voicing 的段级曲线，按音符时长给 vibratoEnv。Sharp 打开就带着
+    这版曲线，直接在上面改；同时不再写密采样 pitchDelta（那是 tune 报告的
+    逐帧音高，会和 SynthV 自己的颤音打架，也让工程文件变得很重）。
+    params=None（默认）时保持老行为：只写 tune 报告里的 pitchDelta。
+    """
     base = Path(project_path)
     notes, src = _notes_from_project(base)
     bpm = _bpm_of(base)
@@ -107,19 +128,43 @@ def export_svp(project_path, out=None):
     pitch_points = [[blick(t), round(c, 1)] for t, c in pts if t <= total_sec + 1.0]
 
     track_uuid = "0f0e0d0c-0b0a-4908-8706-050403020100"
+    meter = str(_project_meter(base)).strip() or "4/4"
+
+    # 调教基线：段级曲线 + 颤音包络（要不要写由 params 决定）
+    tuned, param_stats, param_source = {}, {}, None
+    if params:
+        mode = str(params).lower()
+        if mode in ("auto", "on", "sections", "section", "score"):
+            project = load_project(base) or {}
+            built = vocalparams.build(project, notes, bpm, meter, project_path=base)
+            tuned = vocalparams.to_blick(built["curves"], bpm, BLICK_PER_BEAT)
+            param_stats = dict(built["stats"])
+            param_source = built["source"]
+            # 有调教基线时不要密采样 pitchDelta：会锁死 SynthV 的自动音高与颤音
+            pitch_points = []
+            param_stats["pitchDeltaDropped"] = bool(pts)
+        elif mode in ("off", "none", "no"):
+            pitch_points = []
+
+    def _curve(key):
+        return {"mode": "linear" if key == "pitchDelta" else "cubic",
+                "points": tuned.get(key) or []}
+
+    num, _, den = meter.partition("/")
     doc = {
         "library": [],
         "renderConfig": {
-            "destination": "./",
-            "filename": base.name,
+            "destination": destination if destination else "./",
+            "filename": filename if filename else base.name,
             "numChannels": 1,
             "aspirationFormat": "noAspiration",
-            "bitDepth": 16,
-            "sampleRate": 44100,
+            "bitDepth": int(bit_depth),
+            "sampleRate": int(sample_rate),
             "exportMixDown": True,
         },
         "time": {
-            "meter": [{"index": 0, "numerator": 4, "denominator": 4}],
+            "meter": [{"index": 0, "numerator": int(num or 4),
+                       "denominator": int(den or 4)}],
             "tempo": [{"position": 0, "bpm": bpm}],
         },
         "version": 120,
@@ -128,21 +173,21 @@ def export_svp(project_path, out=None):
             "groups": [],
             "dispColor": "ff7db235",
             "dispOrder": 0,
-            "renderEnabled": False,
+            "renderEnabled": bool(render),
             "mixer": {"gainDecibel": 0.0, "pan": 0.0, "mute": False,
                       "solo": False, "display": True},
             "mainGroup": {
                 "name": "main",
                 "uuid": track_uuid,
                 "parameters": {
-                    "pitchDelta": {"mode": "linear", "points": pitch_points},
-                    "vibratoEnv": {"mode": "cubic", "points": []},
-                    "loudness": {"mode": "cubic", "points": []},
-                    "tension": {"mode": "cubic", "points": []},
-                    "breathiness": {"mode": "cubic", "points": []},
-                    "voicing": {"mode": "cubic", "points": []},
-                    "gender": {"mode": "cubic", "points": []},
-                    "toneShift": {"mode": "cubic", "points": []},
+                    "pitchDelta": _curve("pitchDelta"),
+                    "vibratoEnv": _curve("vibratoEnv"),
+                    "loudness": _curve("loudness"),
+                    "tension": _curve("tension"),
+                    "breathiness": _curve("breathiness"),
+                    "voicing": _curve("voicing"),
+                    "gender": _curve("gender"),
+                    "toneShift": _curve("toneShift"),
                 },
                 "notes": svp_notes,
             },
@@ -171,7 +216,17 @@ def export_svp(project_path, out=None):
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-    return {
+
+    banks = []
+    try:
+        from . import voicebanks as voicebanks_mod
+        report = voicebanks_mod.scan()
+        banks = [item["name"] for item in report.get("found", [])
+                 if item.get("kind") == "synthv-voicebank"]
+    except Exception:
+        banks = []
+    pick = ("；SynthV 里已装：" + "、".join(banks)) if banks else ""
+    result = {
         "ok": True,
         "format": "svp",
         "file": str(out),
@@ -179,9 +234,23 @@ def export_svp(project_path, out=None):
         "bpm": bpm,
         "pitchPoints": len(pitch_points),
         "notesFrom": src,
-        "next": "在 Synthesizer V 里打开，选洛天依 AI 声库；唱完导出干声，"
-                "再用 music_vocals mode=import 导回工程做语调教/调教/混音。",
+        "synthvBanks": banks,
+        "renderConfig": doc["renderConfig"],
+        "next": "在 Synthesizer V 里打开，选一个声库（MEDIUM5 的兼容版也能用）" + pick +
+                "；渲染面板里目标文件夹/文件名已经填好，点「导出为文件」即可；"
+                "或者直接用 music_synthv 让它打开并尝试自动导出。" +
+                "唱完导出干声，再用 music_vocals mode=import 导回工程做语调教/调教/混音。",
     }
+    if param_stats:
+        result["params"] = param_stats
+        result["paramSource"] = param_source
+        result["next"] = (
+            f"已写入调教基线（{param_source}，{sum(v for k, v in param_stats.get('points', {}).items() if k != 'vibratoEnv')} "
+            f"个段落参数点 + {param_stats.get('points', {}).get('vibratoEnv', 0)} 个颤音点）；"
+            "在 Synthesizer V 里打开就能在曲线上继续改，改完点「导出为文件」。"
+            "没有 sections 的工程只会写颤音包络。"
+        )
+    return result
 
 
 def _xml_text(value):
@@ -257,10 +326,10 @@ def export_vsqx(project_path, out=None, singer="Luotianyi_CHN_Meng"):
     }
 
 
-def export_tune(project_path, fmt="svp", out=None):
+def export_tune(project_path, fmt="svp", out=None, params=None):
     fmt = (fmt or "svp").lower().lstrip(".")
     if fmt == "svp":
-        return export_svp(project_path, out)
+        return export_svp(project_path, out, params=params)
     if fmt == "vsqx":
         return export_vsqx(project_path, out)
     raise ValueError("只支持 svp / vsqx")
@@ -313,8 +382,14 @@ def parse_vsqx(path):
 
 
 def parse_svp(path):
-    """读 svp：blicks 换秒，取音符最多的那条轨。"""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    """读 svp：blicks 换秒，取音符最多的那条轨。
+
+    Sharp 自己保存的 .svp 会在 JSON 后面跟一个 NUL 字节（UTF-8 文本里表现为
+    \\x00），直接 json.loads 会报 "Extra data" / "Unexpected non-whitespace
+    character after JSON"，所以先剥尾部空白与 NUL。
+    """
+    raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    data = json.loads(raw.rstrip("\x00 \r\n\t"))
     tempo = 120.0
     try:
         tempo = float(data["time"]["tempo"][0]["bpm"])

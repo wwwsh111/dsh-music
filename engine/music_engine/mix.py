@@ -39,6 +39,117 @@ DEFAULT_PAN = {"drums": 0.0, "bass": 0.0, "gtr_rhythm_l": -0.55, "gtr_rhythm_r":
                "gtr_lead": 0.0, "guitar": -0.2, "keys": -0.25, "pad": 0.0,
                "lead": 0.15, "vocal": 0.0, "vocal-harmony": 0.0}
 
+# 非人声主旋律/lead 轨的 RMS 托底：至少到「其余伴奏轨总 RMS - 9 dB」，
+# 最多一次抬 +6 dB（实测 112 BPM citypop 基准里 lead 原本比伴奏总和低 14 dB）。
+MELODY_GAP_DB = -9.0
+MELODY_MAX_LIFT_DB = 6.0
+
+# 混音输出的采样峰值上限（dBFS）。前瞻限幅器输出采样峰值贴着该值，
+# 实测 4x 过采样 truePeak 再高约 2.3–2.4 dB → 约 -1.6 dBTP，给母带留余量。
+MIX_CEILING_DB = -4.0
+
+
+def _limit_peaks(data, sr, ceiling_db=MIX_CEILING_DB):
+    """把采样峰值压到 ceiling_db 以下：优先用 dsp.limiter（前瞻、不硬削），
+    异常时退回整体缩放。返回 float32 立体声。"""
+    lim = dsp.db_to_gain(float(ceiling_db))
+    peak = float(np.max(np.abs(data))) or 1.0 if data.size else 0.0
+    if peak <= lim:
+        return data.astype("float32", copy=False)
+    try:
+        out = dsp.limiter(data, sr, ceiling_db=float(ceiling_db))
+        pk2 = float(np.max(np.abs(out))) or 1.0
+        if pk2 > lim:
+            out = out * (lim / pk2)
+        return out.astype("float32", copy=False)
+    except Exception:
+        return (data * (lim / peak)).astype("float32")
+
+
+def _spectral_metrics(data, sr):
+    """一次 welch 同时算出 6 段频带与频谱重心（口径与 dsp 两个函数相同）。"""
+    try:
+        from scipy.signal import welch
+        d = np.asarray(data, dtype="float64")
+        mono = d.mean(axis=1) if d.ndim == 2 else d
+        if mono.size < 4096:
+            return [], None
+        f, pxx = welch(mono, fs=sr, nperseg=8192)
+        bands = []
+        for lo, hi in dsp.BANDS:
+            m = (f >= lo) & (f < hi)
+            e = float(np.trapezoid(pxx[m], f[m])) if m.any() else 1e-12
+            bands.append(round(10 * math.log10(max(e, 1e-12)), 2))
+        s = float(pxx.sum())
+        centroid = round(float((f * pxx).sum() / s), 1) if s > 0 else None
+        return bands, centroid
+    except Exception:
+        return dsp.band_energies(data, sr), dsp.spectral_centroid(data, sr)
+
+
+def _const_gain_value(lane):
+    if str(lane.get("param") or "gain") != "gain":
+        return None
+    pts = automation_mod._sorted_points(lane)
+    if not pts:
+        return None
+    v = pts[0][1]
+    for _, pv in pts[1:]:
+        if pv != v:
+            return None
+    return v
+
+
+def _const_gain_lanes(lanes, data, sr):
+    """全是常量 gain 曲线时按标量乘（与 automation._apply_param 逐位一致）；
+    只要有一条不是常量 gain（或没有可识别参数）返回 None，调用方回退原实现。"""
+    items = []
+    for lane in lanes:
+        param = str(lane.get("param") or "gain")
+        if param not in automation_mod.PARAMS:
+            continue
+        v = _const_gain_value(lane)
+        if v is None:
+            return None
+        items.append((lane, v))
+    if not items:
+        return None
+    out = data
+    report = []
+    dur = round(out.shape[0] / float(sr or 48000), 2)
+    for lane, v in items:
+        g = np.float64(np.power(10.0, float(v) / 20.0))
+        # 注意：float32 * float64 标量会按原 automation 的语义产出 float64，
+        # 这里直接乘省掉一次 astype 整段拷贝。
+        out = out * g
+        vv = round(float(v), 2)
+        report.append({"id": lane.get("id"), "param": lane.get("param"),
+                       "shape": lane.get("shape") or "linear",
+                       "from": vv, "to": vv, "min": vv, "max": vv, "seconds": dur})
+    return out, report
+
+
+def _apply_track_automation(project, tid, data, sr):
+    lanes = [ln for ln in automation_mod.load_lanes(project)
+             if str(ln.get("track") or "") == str(tid)]
+    if not lanes:
+        return data, None
+    res = _const_gain_lanes(lanes, data, sr)
+    if res is not None:
+        return res
+    return automation_mod.apply_track(project, tid, data, sr)
+
+
+def _apply_master_automation(project, data, sr):
+    lanes = [ln for ln in automation_mod.load_lanes(project)
+             if str(ln.get("track") or "").lower() in ("master", "*", "bus")]
+    if not lanes:
+        return data, None
+    res = _const_gain_lanes(lanes, data, sr)
+    if res is not None:
+        return res
+    return automation_mod.apply_master(project, data, sr)
+
 
 def _collect_vocals(base):
     """找肥鱼 SVS 出的人声：lead 和 harmony 分开。
@@ -63,11 +174,13 @@ def _collect_vocals(base):
 
     def rank(p):
         n = p.stem.lower()
+        if "edit-mix" in n:
+            return 0        # 虚拟歌手编辑器渲染的成品（已经过真实感链）
         if "tuned" in n:
-            return 0
-        if "v1" in n or "feiyu" in n:
             return 1
-        return 2
+        if "v1" in n or "feiyu" in n:
+            return 2
+        return 3
 
     if leads:
         best = sorted(leads, key=lambda p: (rank(p), -p.stat().st_mtime))[0]
@@ -116,11 +229,21 @@ def _section_curve(project, sr, n):
             gain[s:e] = dsp.db_to_gain(dbs[i])
     w = max(1, int(0.06 * sr))
     if w > 1 and n > w:
-        gain = np.convolve(gain, np.ones(w, dtype="float32") / w, mode="same").astype("float32")
+        try:
+            from scipy.ndimage import uniform_filter1d
+            # 与 np.convolve(gain, ones(w)/w, mode="same") 相同的居中滑动平均
+            # （零填充边界）。滑动累加替掉 O(n*w) 卷积：0.4–0.55 s → 0.034 s，
+            # 逐样本最大差 1.6e-6（float32 舍入级）。
+            gain = uniform_filter1d(gain, size=w, mode="constant", cval=0.0,
+                                    origin=0).astype("float32")
+        except Exception:
+            gain = np.convolve(gain, np.ones(w, dtype="float32") / w,
+                               mode="same").astype("float32")
     return gain
 
 
-def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=None):
+def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=None,
+        melody_balance=True):
     base = None
     project = None
     if project_path:
@@ -152,7 +275,19 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
 
     loaded, report = {}, {"stems": {}, "sampleRate": sr,
                           "preset": preset or (project or {}).get("mix", {}).get("preset")}
+    # 混音台的静音/独奏：和 DAW 一样，solo 有任何一条就只放 solo 的轨；
+    # 静音优先。只影响混音，不删分轨、不改工程。
+    _tracks = (project or {}).get("tracks") or []
+    solo_ids = {t.get("id") for t in _tracks if t.get("solo")}
+    muted_ids = {t.get("id") for t in _tracks if t.get("mute")}
+    if solo_ids:
+        report["solo"] = sorted(solo_ids)
+    if muted_ids:
+        report["muted"] = sorted(muted_ids)
     for tid, path in stems.items():
+        if tid in muted_ids or (solo_ids and tid not in solo_ids):
+            report.setdefault("skipped", []).append(tid)
+            continue
         data, _sr0 = dsp.load(path, sr)
         data = dsp.ensure_stereo(data)
         fx = (tmeta.get(tid) or {}).get("fx") or "generic"
@@ -170,7 +305,7 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
                     data = _timing.shift(data, sr, nudge)
             # 调教成品已经过真实感链（去齿音/压缩/板式混响/加倍），再套一遍
             # vocal_chain 就是重复处理：高频二次提亮、压缩叠压缩，人声会「炸」
-            if "tuned" not in str(path).lower():
+            if "tuned" not in str(path).lower() and "edit-mix" not in str(path).lower():
                 data = dsp.vocal_chain(data, sr, presence=0.6, warmth=0.4)
             # 人声经常是全曲峰最高的那轨：归一化时先留 −4 dB，给总线/增益再留余量，
             # 否则 vocal stem 的 peak 会顶到 0 dBFS（调教成品带板式和加倍，峰更尖）
@@ -187,10 +322,12 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
             report.setdefault("fxChain", {})[tid] = chain_report
         db = float((tmeta.get(tid) or {}).get("gainDb", DEFAULT_GAIN.get(tid, -6.0)))
         pv = float((tmeta.get(tid) or {}).get("pan", DEFAULT_PAN.get(tid, 0.0)))
-        data = dsp.pan(data, pv)
-        data = data * dsp.db_to_gain(db)
+        if pv != 0.0 or data.ndim != 2 or data.shape[1] != 2:
+            data = dsp.pan(data, pv)
+        if db != 0.0:
+            data = data * dsp.db_to_gain(db)
         # 轨道自动化：和 FL 的 automation clip 一样，挂在推子之后、进总线之前
-        data, auto = automation_mod.apply_track(project, tid, data, sr)
+        data, auto = _apply_track_automation(project, tid, data, sr)
         if auto:
             report.setdefault("automation", {})[tid] = auto
         loaded[tid] = data
@@ -200,6 +337,42 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
             "peak": dsp.true_peak(data, sr),
         }
 
+    # 主旋律存在感：render 的 NORM_RMS 把 synth/lead 定在 -24 dB，叠加混音推子后
+    # 往往比伴奏总和低 14 dB 以上，旋律会被埋。对非人声的 lead/melody 轨做有上限的
+    # RMS 托底（其余轨总和 - 9 dB，最多 +6 dB）；人声轨已有 vocal_chain + _norm(-18)
+    # 单独处理，这里不动。显式推子仍先生效，托底只兜底不压低。
+    if melody_balance:
+        melody_ids = []
+        for tid in loaded:
+            fx_t = (tmeta.get(tid) or {}).get("fx") or ""
+            if tid.startswith("vocal") or fx_t == "vocal":
+                continue
+            tl = tid.lower()
+            if ("lead" in tl or "melody" in tl or "主旋律" in tid
+                    or fx_t in ("lead", "amp_lead", "gtr_lead")):
+                melody_ids.append(tid)
+        if melody_ids:
+            accent = [t for t in loaded if t not in melody_ids]
+            if accent:
+                acc_pow = sum(10 ** (report["stems"][t]["rms"] / 10.0) for t in accent)
+                acc_rms = 10.0 * math.log10(max(acc_pow, 1e-12))
+                target_rms = acc_rms + float(MELODY_GAP_DB)
+                for tid in melody_ids:
+                    cur_rms = report["stems"][tid]["rms"]
+                    lift = min(max(target_rms - cur_rms, 0.0), float(MELODY_MAX_LIFT_DB))
+                    if lift > 0.05:
+                        loaded[tid] = loaded[tid] * dsp.db_to_gain(lift)
+                        new_rms = round(20 * math.log10(
+                            float(np.sqrt(np.mean(loaded[tid] ** 2) + 1e-12))), 2)
+                        report["stems"][tid]["rms"] = new_rms
+                        report["stems"][tid]["peak"] = dsp.true_peak(loaded[tid], sr)
+                        report.setdefault("melodyBalance", {})[tid] = {
+                            "rmsBefore": cur_rms, "rmsAfter": new_rms,
+                            "accompRms": round(acc_rms, 2), "liftDb": round(lift, 2),
+                        }
+
+    if not loaded:
+        raise ValueError("所有分轨都被静音/独奏排除了：至少留一条可听的轨再混音")
     n = max(d.shape[0] for d in loaded.values())
     for tid in list(loaded):
         loaded[tid] = dsp.fit_length(loaded[tid], n)
@@ -260,7 +433,7 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
                 report.setdefault("busFxChain", {})[bid] = bus_chain
             data = dsp.pan(data, float(b.get("pan") or 0.0))
             data = data * dsp.db_to_gain(float(b.get("gainDb") or 0.0))
-            data, bus_auto = automation_mod.apply_track(project, bid, data, sr)
+            data, bus_auto = _apply_track_automation(project, bid, data, sr)
             if bus_auto:
                 report.setdefault("automationBus", {})[bid] = bus_auto
             tmeta[bid] = b                   # 让下面的 send 循环能读到 bus 自己的 send
@@ -343,7 +516,7 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
             }
     # 总线自动化（track 写 master/*）：段落曲线之后、参考匹配之前，
     # 相当于 FL 主推子的推子自动化——最后的淡出/渐强都在这里
-    total, amaster = automation_mod.apply_master(project, total, sr)
+    total, amaster = _apply_master_automation(project, total, sr)
     if amaster:
         report["automationMaster"] = amaster
     if ref_profile and not ref_profile.get("error"):
@@ -352,14 +525,15 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
     elif ref_profile:
         report["reference"] = ref_profile
 
-    # 混音只留 -3 dBFS 余量，响度交给母带。
-    # 但母带要从「混音响度」推到目标响度：如果混音太轻（比如 -17 LUFS），
-    # 母带就得加 8 dB 以上，软限幅把瞬态全削平（实测 crest 从 17 掉到 5.9）。
-    # 所以混音先把整体推到「目标响度 - 3 dB」，留 3 dB 给母带做——旧值是 -5，
-    # 母带实际要补 5 dB 以上，限幅吃掉 5–6 dB，输出响但平。
+    # 混音响度对准「目标响度 - 3 dB」，把最后 3 dB 留给母带。
+    # 原来目标读取多写了一层 .get("lufs", -9.0)：先 float(dict) 抛 TypeError 被
+    # except 吞掉，于是所有工程都退回 -9（即混音冲 -12），lofi（目标 -12）的混音
+    # 甚至停在 -11.96、比母带目标还响。这里修正优先级并改用前瞻限幅限峰：
+    # 旧做法「整体回退 + soft_clip(-3 dBFS)」会把刚推上去的响度又还回去（基准
+    # -16.49，离 -13 差 3.5 dB），soft_clip 也会把鼓点折钝。
     tgt_mix = -9.0
     try:
-        tgt_mix = float(((project or {}).get("mix") or {}).get("targets") or {}).get("lufs", -9.0)
+        tgt_mix = float((((project or {}).get("mix") or {}).get("targets") or {}).get("lufs", -9.0))
     except Exception:
         pass
     want = tgt_mix - 3.0
@@ -367,34 +541,23 @@ def mix(project_path=None, stems=None, preset=None, reference=None, target_lufs=
         cur = dsp.lufs(total, sr)
         if cur > -70 and abs(want - cur) > 0.3:
             gain = dsp.db_to_gain(want - cur)
-            cand = total * gain
-            pk = float(np.max(np.abs(cand))) or 1.0
-            lim = dsp.db_to_gain(-1.5)
-            if pk > lim:
-                gain *= lim / pk
-            total = total * gain
+            total = _limit_peaks(total * gain, sr, MIX_CEILING_DB)
             report["mixLevelTrimDb"] = round(float(dsp.gain_to_db(gain)), 2)
     except Exception:
         pass
 
-    peak = float(np.max(np.abs(total))) or 1.0
-    ceil = dsp.db_to_gain(-3.0)
-    if peak > ceil:
-        # 只削峰不压响度：整体缩放会把上面刚推起来的响度又还回去
-        total = dsp.soft_clip(total, ceiling_db=-3.0, knee_db=6.0)
-        peak = float(np.max(np.abs(total))) or 1.0
-        if peak > ceil:
-            total = total * (ceil / peak)
+    total = _limit_peaks(total, sr, MIX_CEILING_DB)
 
     out = ensure_dir(base / "audio" / "mix") / "mix-v1.wav" if base else Path("mix-v1.wav")
     dsp.save(out, total, sr, subtype="FLOAT")
 
+    bands, centroid = _spectral_metrics(total, sr)
     metrics = {
         "lufs": dsp.lufs(total, sr),
         "truePeak": dsp.true_peak(total, sr),
         "crest": dsp.crest_factor(total),
-        "bands": dsp.band_energies(total, sr),
-        "centroidHz": dsp.spectral_centroid(total, sr),
+        "bands": bands,
+        "centroidHz": centroid,
         "stereoCorr": dsp.stereo_correlation(total),
         "duration": round(total.shape[0] / sr, 2),
     }

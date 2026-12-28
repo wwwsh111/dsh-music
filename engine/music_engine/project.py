@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .config import ROOT, SAMPLE_RATE
 from .genres import default_bars, get_genre
+from .roles import canon_role
 from .util import ensure_dir, jdump, jload, key_name, parse_key, slugify
 
 
@@ -11,6 +12,25 @@ def _dirs(base):
     for name in ["source", "analysis", "midi", "lyrics", "preview", "report", "logs",
                  "audio/render-v1", "audio/mix", "audio/master", "audio/vocal", "export"]:
         ensure_dir(base / name)
+
+
+METERS = ("4/4", "3/4", "2/4", "6/8", "12/8")
+
+
+def beats_per_bar(meter_or_project="4/4"):
+    """一小节等于几拍（按四分音符计）。
+
+    6/8 在代码里统一折成 3 个四分拍，12/8 折成 6 个。这样 MIDI 的拍点坐标、
+    LRC 的时间戳、点击轨都只需要一条换算，不用每处各写一遍 4。
+    """
+    meter = meter_or_project
+    if isinstance(meter_or_project, dict):
+        meter = meter_or_project.get("meter") or "4/4"
+    try:
+        num, den = str(meter).split("/")
+        return max(0.25, float(num) * 4.0 / float(den))
+    except (ValueError, ZeroDivisionError):
+        return 4.0
 
 
 def project_file(path):
@@ -33,8 +53,12 @@ def save_project(path, project):
     return p
 
 
-def create_project(name=None, genre="citypop", bpm=None, key=None, bars=None):
+def create_project(name=None, genre="citypop", bpm=None, key=None, bars=None,
+                   meter="4/4"):
     pack = get_genre(genre)
+    meter = str(meter or "4/4").replace(" ", "")
+    if meter not in METERS:
+        raise ValueError(f"不支持的拍号 {meter}；可用：{', '.join(METERS)}")
     keyinfo = parse_key(key or pack.get("defaultKey") or ("Am" if "minor" in (pack.get("keyFlavors") or []) else "C"))
     bpm = int(bpm or round(sum(pack.get("bpm", [90, 120])) / 2))
     structure = list(pack.get("structure") or ["intro", "verse", "chorus", "outro"])
@@ -70,9 +94,11 @@ def create_project(name=None, genre="citypop", bpm=None, key=None, bars=None):
     for i, (name_, nbars) in enumerate(zip(structure, base_bars)):
         prog = progressions[i % len(progressions)]
         chords = [prog[j % len(prog)] for j in range(nbars)]
+        # 段落能量按 canonical 角色取值：曲风包里的 a/b/c、hook、drop、build
+        # 先归一，否则「b 段」永远拿不到副歌的 0.9。
         energy = {"intro": 0.25, "verse": 0.5, "prechorus": 0.65, "chorus": 0.9,
-                  "bridge": 0.55, "outro": 0.3, "drop": 1.0, "hook": 0.85,
-                  "build": 0.7, "break": 0.35}.get(str(name_).lower(), 0.6)
+                  "bridge": 0.55, "outro": 0.3, "solo": 0.7}.get(
+                      canon_role(name_), 0.6)
         sections.append({
             "id": f"{name_}{i + 1}", "role": str(name_), "startBar": bar, "bars": nbars,
             "energy": energy, "chords": chords,
@@ -108,7 +134,7 @@ def create_project(name=None, genre="citypop", bpm=None, key=None, bars=None):
     project = {
         "schema": 2, "id": base.name, "title": name or pack.get("name", genre),
         "genre": genre, "modifiers": [], "tempo": bpm, "key": keyinfo,
-        "meter": "4/4", "sampleRate": SAMPLE_RATE,
+        "meter": meter, "sampleRate": SAMPLE_RATE,
         "sections": sections, "tracks": tracks,
         "vocal": {"enabled": True, "language": "zh", "voice": "feiyu",
                   "style": "cute", "lyrics": "lyrics/lyrics.json",

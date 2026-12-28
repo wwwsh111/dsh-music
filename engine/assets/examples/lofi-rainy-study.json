@@ -1,0 +1,34 @@
+{
+  "id": "lofi-rainy-study",
+  "title": "雨夜自习 Lo-Fi",
+  "description": "雨夜学习助眠的 lo-fi：Rhodes 电钢、黑胶底噪与松弛鼓点",
+  "tags": [
+    "lofi",
+    "雨夜",
+    "自习",
+    "助眠",
+    "治愈"
+  ],
+  "text": "写一首关于雨夜自习的歌，lo-fi 风格，速度 78，C大调，4/4拍，24小节。要安静慵懒、带一点怀旧感，像窗外下着细雨在台灯下写作业。编曲用温暖的 Rhodes 电钢、轻轻的黑胶底噪和松弛的鼓点，助眠又治愈。",
+  "brief": {
+    "genre": "lofi",
+    "bpm": 78,
+    "key": "C",
+    "meter": "4/4",
+    "bars": 24,
+    "modifiers": [
+      "温暖",
+      "治愈",
+      "怀旧",
+      "安静",
+      "慵懒",
+      "雨",
+      "夜晚"
+    ],
+    "theme": "雨夜自习",
+    "language": "zh",
+    "voice": "feiyu",
+    "vocalStyle": "gentle",
+    "notes": "Rhodes 电钢 + 黑胶底噪 + 松弛鼓点，整体安静不吵。"
+  }
+}

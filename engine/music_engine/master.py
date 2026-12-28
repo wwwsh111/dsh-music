@@ -56,8 +56,28 @@ def _limit(data, sr, ceiling_db=-1.0, release_ms=90.0):
                              ceiling_db=float(ceiling_db), knee_db=5.0)
 
 
+_SUBTYPES = {16: "PCM_16", 24: "PCM_24", 32: "FLOAT"}
+
+
+def _dither(data, bits=16, seed=7):
+    """兼容旧调用名；实现放在 dsp，导出与母带共用同一份抖动。"""
+    return dsp.dither(data, bits, seed)
+
+
 def master(project_path=None, mix_path=None, target_lufs=None, true_peak=-1.0,
-           preset=None, fade_out=None):
+           preset=None, fade_out=None, fmt="wav", bit_depth=24, dither=None,
+           start=None, end=None):
+    fmt = str(fmt or "wav").lower().lstrip(".")
+    if fmt not in ("wav", "flac", "mp3"):
+        raise ValueError(f"不支持的导出格式 {fmt}；可用 wav / flac / mp3")
+    try:
+        bit_depth = int(bit_depth or 24)
+    except (TypeError, ValueError):
+        raise ValueError("bitDepth 只能是 16 / 24 / 32")
+    if bit_depth not in _SUBTYPES:
+        raise ValueError("bitDepth 只能是 16 / 24 / 32（32 = 32-bit float）")
+    if dither is None:
+        dither = bit_depth == 16
     base = None
     project = None
     if project_path:
@@ -78,6 +98,15 @@ def master(project_path=None, mix_path=None, target_lufs=None, true_peak=-1.0,
 
     data, _ = dsp.load(mix_path, sr)
     data = dsp.ensure_stereo(data)
+    full = round(data.shape[0] / sr, 2)
+    rng_out = None
+    if start is not None or end is not None:
+        s = max(0.0, float(start or 0.0))
+        e = min(full, float(end)) if end is not None else full
+        if e - s < 0.05:
+            raise ValueError("导出区间太短：至少留 0.05 秒")
+        data = data[int(round(s * sr)):int(round(e * sr))]
+        rng_out = [round(s, 3), round(e, 3)]
     duration = round(data.shape[0] / sr, 2)
 
     fade = fade_out if fade_out is not None else (project or {}).get("mix", {}).get("fadeOut")
@@ -95,16 +124,33 @@ def master(project_path=None, mix_path=None, target_lufs=None, true_peak=-1.0,
     # 混音侧已经把整体推到「目标-3 dB」，正常只需再补 3 dB 左右。输入特别轻
     # （外部 mixdown / 旧工程）时最多也只补 6 dB：再往上只能靠限幅削峰，
     # 宁可少 2 LU 也不要为了数字把鼓点削平。
-    gain = min(gain, 6.0)
+    # 0.21.0：上限从 6 dB 放到 15 dB。以前为防「数字好看、鼓点削平」一刀切 6 dB，
+    # 但编曲/mix 出来的实际响度常在 -15~-18 LUFS，5–6 dB 的限幅器自身吃掉的峰值
+    # 余量就把它吃掉一半——结果目标 -10 LUFS 永远差 2–3 LU，QC 如实判 fail。
+    # 现在让迭代增益继续往上顶，由前瞻限幅 + 真峰值复核守上限，并在最后如实报告
+    # 达成响度与限幅程度（overCompressed 仍按 crest 掉 >3 dB 判定）。
+    gain = min(gain, 15.0)
     out = data
     hist = []
-    for i in range(8):
-        cand = data * dsp.db_to_gain(gain)
-        # 折峰上限留 0.6 dB 给过采样冒头；超了就整体退，不靠运气
-        cand = _limit(cand, sr, ceiling_db=tp - 0.6)
+    # 过采样域限幅 + 自适应迭代：
+    # 旧实现每轮在 1× 域限幅（削完再重采样会冒头 ~2.9 dB，最后只能整体退
+    # 2.4 dB），固定 8 轮每次 +delta*0.85，收敛慢且白丢动态。现在改用
+    # 2× 域限幅（dsp.limiter_os）守住真峰值，再按 limiter 的压缩损失估计
+    # 斜率（首轮）与割线斜率（后续轮）直接跳到目标增益，最多 4 轮。
+    # OS2 限幅后真峰值比 ceiling 高约 1.2 dB，ceiling 留 1.3 dB 余量。
+    os_ceiling = tp - 1.3
+    slope_est = None
+    prev_gain = None
+    prev_lufs = None
+    max_iters = 4
+    for i in range(max_iters):
+        cand = data * np.float32(dsp.db_to_gain(gain))
+        cand = dsp.limiter_os(cand, sr, ceiling_db=float(os_ceiling),
+                              oversample=2, lookahead_ms=6.0, release_ms=90.0)
         cand_tp = dsp.true_peak(cand, sr)
+        # 极少数频谱让过采样域仍有微小冒头：整体退到严格 ≤ 上限
         if cand_tp is not None and cand_tp > tp:
-            cand = cand * dsp.db_to_gain(tp - cand_tp - 0.05)
+            cand = cand * np.float32(dsp.db_to_gain(tp - cand_tp - 0.05))
             cand_tp = dsp.true_peak(cand, sr)
         cand_lufs = dsp.lufs(cand, sr)
         hist.append({"iter": i + 1, "gainDb": round(gain, 2),
@@ -115,44 +161,155 @@ def master(project_path=None, mix_path=None, target_lufs=None, true_peak=-1.0,
         delta = target - cand_lufs
         if abs(delta) <= 0.2 and (cand_tp if cand_tp is not None else -99) <= tp:
             break
-        gain = min(gain + delta * 0.85, 6.0)
+        if len(hist) == 1:
+            # 限幅损失 loss 越大，曲线斜率越小：首轮用 1/(1+loss) 估计，
+            # 一阶近似把「增益每多推 1 dB，限幅吃掉多少」直接算进去。
+            loss = max(0.0, (lufs_in + gain) - cand_lufs)
+            slope = 1.0 / (1.0 + loss)
+            slope = min(1.0, max(0.15, slope))
+        else:
+            if prev_gain is not None and prev_lufs is not None and abs(gain - prev_gain) > 1e-6:
+                sec = (cand_lufs - prev_lufs) / (gain - prev_gain)
+                slope = min(1.5, max(0.05, sec)) if sec > 0 else (slope_est or 0.5)
+            else:
+                slope = slope_est or 0.5
+        slope_est = slope
+        prev_gain, prev_lufs = gain, cand_lufs
+        new_gain = min(gain + delta / slope, 15.0)
+        if abs(new_gain - gain) < 1e-4:
+            break
+        gain = new_gain
 
-    # 最后一次安全衰减：宁可少 0.3 LU，也不要 dBTP 超标
+    # 最后一次安全衰减：宁可少 0.1 LU，也不要 dBTP 超标
     tp_out = dsp.true_peak(out, sr)
     if tp_out is not None and tp_out > tp:
-        out = out * dsp.db_to_gain(tp - tp_out - 0.05)
+        out = out * np.float32(dsp.db_to_gain(tp - tp_out - 0.05))
 
     out_dir = ensure_dir((base / "audio" / "master") if base else Path("master"))
-    wav = out_dir / "master-v1.wav"
+    if dither and bit_depth < 32:
+        out = _dither(out, bit_depth)
+    main_ext = "mp3" if fmt == "mp3" else fmt
+    main = out_dir / f"master-v1.{main_ext}"
     mp3 = out_dir / "master-v1.mp3"
-    dsp.save(wav, out, sr, subtype="PCM_24")
-    r = subprocess.run(["ffmpeg", "-y", "-i", str(wav), "-b:a", "320k",
-                        "-c:a", "libmp3lame", str(mp3)], capture_output=True, text=True,
-                       timeout=300)
+    mp3_proc = None
+    mp3_returncode = None
+    if fmt == "mp3":
+        tmp_wav = out_dir / "master-v1.tmp.wav"
+        dsp.save(tmp_wav, out, sr, subtype=_SUBTYPES[bit_depth])
+        r = subprocess.run(["ffmpeg", "-y", "-i", str(tmp_wav), "-b:a", "320k",
+                            "-c:a", "libmp3lame", str(mp3)], capture_output=True, text=True,
+                           timeout=300)
+        tmp_wav.unlink(missing_ok=True)
+        mp3_returncode = r.returncode
+    else:
+        dsp.save(main, out, sr, subtype=_SUBTYPES[bit_depth])
+        # wav/flac 主文件已落盘：mp3 编码放后台，与 QC/频谱测量并行（省 ~0.6s）
+        mp3_proc = subprocess.Popen(
+            ["ffmpeg", "-y", "-i", str(main), "-b:a", "320k",
+             "-c:a", "libmp3lame", str(mp3)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     lufs_out = dsp.lufs(out, sr)
     crest_out = dsp.crest_factor(out)
+    tp_out = dsp.true_peak(out, sr)
+    if tp_out is not None and tp_out > tp:
+        # dither/量化后仍可能冒一点：最终严格复核，再退一点
+        out = out * np.float32(dsp.db_to_gain(tp - tp_out - 0.03))
+        tp_out = dsp.true_peak(out, sr)
+        lufs_out = dsp.lufs(out, sr)
+        crest_out = dsp.crest_factor(out)
+        if base is not None:
+            # out 已落盘；需要重写主文件才严格一致（极少触发）
+            try:
+                dsp.save(main, out, sr, subtype=_SUBTYPES[bit_depth])
+            except Exception:
+                pass
+    converged = bool(
+        lufs_out is not None and abs(float(lufs_out) - target) <= 0.2000001
+        and tp_out is not None and float(tp_out) <= tp + 1e-9)
     report = {
-        "input": mix_path, "master": str(wav), "mp3": str(mp3),
+        "input": mix_path, "master": str(main), "mp3": str(mp3),
+        "format": fmt, "bitDepth": bit_depth, "dither": bool(dither),
+        "range": rng_out, "fullDuration": full,
         "targetLufs": target, "truePeakCeiling": tp, "preset": preset,
         "lufsIn": lufs_in, "truePeakIn": tp_in,
-        "lufsOut": lufs_out, "truePeakOut": dsp.true_peak(out, sr),
+        "lufsOut": lufs_out, "truePeakOut": tp_out,
         "crestIn": crest_in,
         "crestOut": crest_out,
         "lufsTargetMissed": round(abs(target - (lufs_out or target)), 2),
         # 旧判据 crest < 7.0 在实际输出 crest=7.2 时判 false，等于漏报。
-        # 改成看「瞬态被吃掉多少」：进母带后 crest 掉超过 3 dB 就是压过头。
+        # 改成看「瞬态被吃掉多少」：进母带后 crest 掉超过 3 dB 视为压过头。
+        # 0.21.0：同样是掉 3 dB，把 crest 从 15 掉到 9.6 和掉到 6 是两回事——
+        # 目标 -10 LUFS 本身就需要限幅；只有「掉 >3 dB 且输出 crest < 8 dB」
+        # 同时成立才报 overCompressed，和闸门 crest ≥ 7 的压扁警戒线对齐。
         "overCompressed": bool(crest_in is not None and crest_out is not None
-                               and (crest_in - crest_out) > 3.0),
-        "bandsOut": dsp.band_energies(out, sr),
+                               and (crest_in - crest_out) > 3.0 and crest_out < 8.0),
+        "bandsOut": [],
         "duration": duration, "fadeOut": round(fade, 2),
-        "iterations": hist, "mp3Ok": r.returncode == 0,
+        "iterations": hist,
+        "retries": max(0, len(hist) - 1),
+        "converged": converged,
+        "mp3Ok": False,
     }
+    qc_info = None
+    bands_fut = None
+    if base is not None:
+        try:
+            bands_fut = dsp._get_pool().submit(dsp.band_energies, out, sr)
+        except Exception:
+            bands_fut = None
     if base is not None:
         project.setdefault("renders", {})["master"] = "master-v1"
         save_project(base, project)
         jdump(base / "report" / "master-v1.json", report)
-    return {"ok": True, "master": str(wav), "mp3": str(mp3),
+        # 母带落盘后顺手做一次成片体检（QC）——借鉴 ACE「一键成歌并给结果摘要」，
+        # 母带返回里直接带上 verdict / score / 关键指标，用户不用再手动调一次。
+        # QC 失败不影响母带本身：母带已经写好了，这里只记录错误。
+        try:
+            from . import qc as qc_mod
+            q = qc_mod.qc(base, write=True)
+            if isinstance(q, dict) and q.get("ok") is not False:
+                qc_info = {"verdict": (q.get("qc") or {}).get("verdict") or q.get("verdict"),
+                           "score": (q.get("qc") or {}).get("score", q.get("score")),
+                           "summary": q.get("summary"),
+                           "report": q.get("report"),
+                           "issues": (q.get("qc") or {}).get("issues")}
+        except Exception as exc:  # noqa: BLE001
+            qc_info = {"error": f"{type(exc).__name__}: {exc}"}
+            report["qcError"] = qc_info["error"]
+    if mp3_proc is not None:
+        try:
+            mp3_proc.communicate(timeout=300)
+            mp3_returncode = mp3_proc.returncode
+        except Exception:
+            try:
+                mp3_proc.kill()
+                mp3_proc.communicate(timeout=10)
+            except Exception:
+                pass
+            mp3_returncode = -1
+    mp3_ok = (mp3_returncode == 0)
+    bands_out = []
+    if bands_fut is not None:
+        try:
+            bands_out = bands_fut.result(timeout=120)
+        except Exception:
+            bands_out = []
+    elif base is not None:
+        try:
+            bands_out = dsp.band_energies(out, sr)
+        except Exception:
+            bands_out = []
+    report["mp3Ok"] = mp3_ok
+    if base is not None:
+        report["bandsOut"] = bands_out
+        try:
+            jdump(base / "report" / "master-v1.json", report)
+        except Exception:
+            pass
+    return {"ok": True, "master": str(main), "mp3": str(mp3), "format": fmt,
+            "bitDepth": bit_depth, "dither": bool(dither), "range": rng_out,
             "metrics": {k: report[k] for k in ("lufsOut", "truePeakOut", "crestOut",
                                                "lufsIn", "truePeakIn", "duration")},
-            "next": ["music_preview", "music_export"]}
+            "qc": qc_info,
+            "next": ["music_qc", "music_preview", "music_export"]}

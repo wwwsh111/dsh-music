@@ -102,20 +102,39 @@ music_project {op:"create", name:"<slug>", genre, bpm, key, bars}
 ```
 music_lyrics {op:"set", project, text}
 ```
-中文一字一音；延音用 `_`；换行 = 乐句；标点不唱。改到 `warnings` 为空再进 S4。
+中文一字一音；延音用 `_`（校验按延长后的音节数计）；换行 = 乐句；标点不唱。改到 `warnings` 为空再进 S4。
 英文/日文只能念白（`music_vocals mode:"speak"`），不要承诺演唱。
 
 产物 `lyrics/lyrics.json` 是 dict：
-`{language, text, sections:[{section, lines:[{text, syllables, suggestedBars}], syllables}], warnings, totalSyllables}`。
-句数 = 各段 `lines` 之和；`warnings` 是「字数不是 4 的倍数」这类可执行的短句，要逐条改或明确接受。
+`{language, text, sections:[{section, lines:[{text, syllables, suggestedBars}], syllables}], warnings, totalSyllables, rhyme, rhymeSummary, lengthProfile, filler, wording}`。
+句数 = 各段 `lines` 之和；`warnings` 是「句子过长 / 太短 / 副歌韵脚太散 / 衬词偏多」这类可执行短句，要逐条改或明确接受；
+不再有「字数不是 4 的倍数」。`rhymeSummary.chorusConsistent` 进 S3 门禁。
+`wording` 是措词度量（人称比/高频字/具象比/生僻字/hook 句/结构 + tips）；`standard`（music_lyrics 返回值）是按角色句数、句长、全曲中位、主韵覆盖、钩子复现的段落级判定。写的时候看 `warnings`/`wording`，成稿看 `standard`。
+
+验收（`standard.lyrics`，阈值在 `standards.py` 的 `LYRIC`）：`ok` 为 True，且
+每段句数落在表内（verse 4–8、chorus 4–6、bridge 2–4…）、每句 4–10 字（副歌 4–9）、
+全曲句长中位 6–8、全曲主韵覆盖 ≥0.34、副歌 ≥0.50、衬词 ≤10 个/百字、钩子复现 ≥2 次。
+issues 里 `level:"fail"` 必须改，`warn` 说明或接受。
 
 ### S4 编曲（第一个长阶段）
 ```
 music_compose {project, brief:"<一句话风格>", seed}      # 伴奏 + 人声旋律
+music_plan    {project, action:"get"}                    # 导出可读可改的 plan.yaml（0.20.0）
+music_score   {project, action:"get"}                    # 导出可读可改的 ABC 乐谱（0.20.0）
 music_render  {project}                                  # MIDI → 每轨 WAV
 music_preview {project}                                  # 波形/段落图
 ```
+- 想手控结构/和声/速度/调性：`music_plan` 导出 `plan.yaml` → 改字段 → `action:"apply"` 校验并重编；
+  想手写旋律：`music_score` 导出 ABC → 改音符/和弦 → `action:"apply"` 按谱写回人声与和弦；
+  只想重写部分段落：`music_compose {project, seed:新种子, keep:["verse","chorus"]}`（保留段逐音沿用上一版）。
 - `seed` 固定才能复现；换 seed = 换动机/鼓型/音色。
+- 人声出完先量三条（语料校准，见 SKILL.md「旋律怎么写」）：音域 ≤19 半音；
+  副歌均音高比主歌高 4–7 半音；十六分音符 ≥15%。三条偏了就回 `music_compose` 换 seed 或改歌词句长。
+- 编曲标准（同一份 `standards.py`，compose 时已自动执行）：
+  `standard.arrangement.ok` 为 True；副歌层数按曲风 5–7（pop 6、rock 7）且不少于主歌；
+  副歌比主歌高 4–7 半音；副歌人声密度比 0.85–1.25；前奏 2–4 层、≤12 音/小节。
+  层数已被 `arrangement.apply_layers` 硬约束（intro 不留贝斯、主歌不留 pad），
+  偏了多半是曲风参数或音域包太窄，换 seed 不解决就看 `issues` 的 `hint`。
 - `track:"drums"` 只重生成一轨，别整首重来。
 - 耗时：纯 MIDI 秒级，渲染按轨数 × 时长，一般 10–60 秒。
 
@@ -229,7 +248,7 @@ music_design  {project, style:"swiss", theme:"ikb"}   # design/<slug>-swiss-ikb-
 
 ```powershell
 $py   = "$HOME\.local\share\dsh-music\venv\Scripts\python.exe"
-$gate = ".\tools\music_gate.py"   # 在仓库根目录下执行
+$gate = "<dsh-music 目录>\tools\music_gate.py"
 
 & $py $gate "<工程目录>"                 # 逐条：实测值 → 门限 → 结论 + 下一步该回哪一阶段
 & $py $gate "<工程目录>" --stage S4,S7   # 只查这两段
@@ -250,6 +269,16 @@ $gate = ".\tools\music_gate.py"   # 在仓库根目录下执行
 | S2 | 器乐轨 MIDI 就位 | 全部；人声和声轨可缺（`vocal.harmony` 生成） |
 | S2 | 段落和声有差别 | ≥ 3 种，且不全同（只有 2 种时对 lo-fi / hiphop / trap 判 WARN，不算错） |
 | S3 | 歌词 / 乐句数 | 文件可读；乐句 ≥ 4 |
+| S3 | 句长中位 | 6–8 字（1203 句语料中位 7） |
+| S3 | 主韵覆盖 | ≥ 0.34 全曲 / ≥ 0.50 副歌 |
+| S3 | 衬词密度 | ≤ 10 个/百字 |
+| S3 | 钩子复现 | ≥ 2 次副歌 |
+| S3 | 作词标准偏差 | 0 条（句数/句长/韵脚/衬词/钩子，来自 `standards.py`） |
+| S4 | 副歌层数 | ≥ 4 层（按 `standards.ARRANGE`，pop 6 / rock 7） |
+| S4 | 副歌抬音区 | 4–7 半音（相对主歌均值） |
+| S4 | 副歌密度比 | 0.85–1.25（副歌/主歌人声音符密度） |
+| S4 | 前奏层数 | ≤ 4 层，且 ≤ 12 音/小节 |
+| S4 | 编曲标准偏差 | 0 条（分层撤轨后复测，`standard.arrangement.ok`） |
 | S4 | 分轨峰值 | ≤ 0 dBFS（量落盘 WAV；量不到才用报告自报值并注明） |
 | S4 | 分轨 RMS 贴合 | 与 `rmsTarget` 差 ≤ 1.5 dB |
 | S4 | 渲染时长 | 与「bars × 4 拍 ÷ BPM」差 ≤ 2 s（> 8 s 才算 FAIL） |
@@ -299,7 +328,7 @@ $gate = ".\tools\music_gate.py"   # 在仓库根目录下执行
 **清理器**：`tools/music_gc.py`（默认 dry-run，只读）
 
 ```powershell
-$gc = ".\tools\music_gc.py"   # 在仓库根目录下执行
+$gc = "<dsh-music 目录>\tools\music_gc.py"
 
 & $py $gc                     # 全量盘点：每工程 keep / regenerable / history / junk
 & $py $gc --summary           # 只看合计
@@ -315,7 +344,7 @@ $gc = ".\tools\music_gc.py"   # 在仓库根目录下执行
 - `--apply` 是搬进 `_trash`（保留相对路径 + `manifest.json`），不是删；确认没人再要才 `--purge`。
 - **隔离区与工程在同一块盘时，`--apply` 不释放空间**（只是改目录项）；空间是 `--purge` 之后才腾出来的。
   想「当场腾空又留反悔余地」只有一条路：`--trash-dir` 指到**另一块盘**（跨盘是复制后删除）。
-  工程根如果是指向另一块盘的 junction，隔离区默认跟工程同盘，顺序必须是
+  若音乐根目录是 junction（指向另一路径的同一块盘），注意仍受同盘规则约束，顺序必须是
   `dry-run → --apply → 检查 → --purge`。
 - 用户没点头，不许跑 `--apply`，永远不许对真源目录跑。
 - `report/*.json` 里点名过的音频文件被钉住，永不自动删（脚本里叫 `protected`）；
@@ -355,6 +384,21 @@ $gc = ".\tools\music_gc.py"   # 在仓库根目录下执行
 - 用 `wait:false` 拿 `jobId`，再用 `music_job {jobId}` 轮询；不要挂着一个调用等十分钟。
 - 同一 jobId 续查，不要重复提交（会重复烧 CPU 并生成新版本）。
 - 失败只报事实：哪个阶段、什么错、已经产出了什么。
+
+---
+
+## 0.21.0 工具链快捷方式（先看这里）
+
+- **从一句话开始**：`music_brief {action:"parse", text}` 看解析出的规格 → `action:"create"` 直接建工程并编曲；
+  `action:"examples"` 有 8 条示例可抄。参数是规则启发式解析的，解析不清时直接改表单字段或 `action:"validate"` 看错误。
+- **不知道怎么选 seed**：`music_refine {project, passes:3–5, focus:"balanced"|"vocal"|"groove"|"layers"}`
+  生成多个候选、按硬标准 + 软分选最优并重放写回；`report/refine-v1.json` 记录每个 pass 的得分与胜者。
+- **出片后必看**：`music_master` 返回里带 `qc`（verdict/score/summary/issues）；也可单独
+  `music_qc {project}` 体检母带/混音/任意 wav，报告在 `report/qc.json`。`tools/music_gate.py` 的 S6 会读它；
+  `loudness fail` 通常表示母带没到目标响度（`music_master` 会推高增益并限幅，先看 `lufsTargetMissed` 再决定）。
+- **想直接点着用**：`music_studio {project}` 返回本地 `/studio` 四步制作台（构思→规划→编曲→成片/质检），
+  对应 `/v1/panel/*` 路由；`music_render` 默认并行 + 增量缓存，重复渲染秒回，结果与串行逐采样一致。
+- **改了引擎代码不生效**：引擎是常驻进程，重启 DSH/引擎后再试；新工具在该会话重启后才会出现。
 
 ---
 

@@ -186,6 +186,19 @@ async function engineCall(endpoint, args, exec) {
   return res
 }
 
+// 长任务：给了 async:true 就只入队，立刻返回 jobId，别让 15 分钟超时先到。
+async function engineOrJob(type, args, exec) {
+  const a = args || {}
+  if (a.async) {
+    await ensureEngine()
+    const { async: _ignored, ...params } = a
+    const res = await httpJson(cfg.enginePort, 'POST', '/v1/jobs', { type, params })
+    if (res && res.ok === false) throw new Error(res.error || 'engine error')
+    return res
+  }
+  return engineCall(`/v1/${type}`, a, exec)
+}
+
 function voiceKey() {
   if (!cfg.voiceApiKeyFile || !exists(cfg.voiceApiKeyFile)) return ''
   try { return fs.readFileSync(cfg.voiceApiKeyFile, 'utf8').trim() } catch { return '' }
@@ -348,34 +361,142 @@ export function apply(ctx, rawConfig) {
         bpm: { type: 'number' },
         key: { type: 'string', description: '如 F#m / Cmaj / Am' },
         bars: { type: 'integer', description: '总小节数' },
+        meter: { type: 'string', enum: ['4/4', '3/4', '2/4', '6/8', '12/8'],
+          description: '拍号，默认 4/4；3/4、6/8 会按小节重排鼓与旋律' },
         project: { type: 'string', description: 'open 时的工程目录或 project.json' },
       },
       async (args) => engineCall('/v1/projects', args)),
 
-    tool('music_lyrics', '歌词：set 写入并校验（中文字数/句长），validate 只校验。',
+    tool('music_lyrics', '歌词：set 写入并校验（中文字数/句长/押韵/每小节字数），validate 只校验。'
+      + 'section 只替换某段；meter 按拍号算每小节字数（4/4→4 字，3/4→3 字，6/8→6 字）。'
+      + '返回 standard 按 standards.py 的作词表判句数/句长/主韵覆盖/衬词/钩子复现（issues 里 fail 必改、warn 说明或接受）。',
       {
         op: { type: 'string', enum: ['set', 'validate'], default: 'set' },
         project: { type: 'string', required: true },
         text: { type: 'string', description: '按段落换行的歌词；空行分段' },
-        section: { type: 'string', description: '可选：只设置某段' },
+        section: { type: 'string', description: '可选：只替换某段（保留其它段）' },
+        meter: { type: 'string', enum: ['4/4', '3/4', '2/4', '6/8', '12/8'],
+          description: '拍号，默认 4/4；只影响校验（每小节字数/beatsNeeded），不改落盘文本' },
+        bpm: { type: 'number', description: '可选：BPM，用于给每句算 beatsNeeded' },
       },
       async (args) => engineCall('/v1/lyrics', args)),
 
-    tool('music_compose', '编曲：按曲风与结构生成伴奏 MIDI + 人声旋律 MIDI（歌词单独交给声音服务）。',
+    tool('music_compose', '编曲：按曲风与结构生成伴奏 MIDI + 人声旋律 MIDI（歌词单独交给声音服务）。'
+      + '同时按 standards.py 执行出厂标准：逐段撤掉多余层（intro 无贝斯、主歌无 pad）、'
+      + '把人声副歌整段抬到主歌+6 半音、一字一音出音；返回 standard 报副歌层数/抬音区/密度比。'
+      + 'keep 可做段级 retake：保留列出的段落（id 或角色名如 verse/chorus）沿用上一版 MIDI 的音符原样不动，'
+      + '只把其余段落用新 seed 重编（要求 tempo/meter/key 与上次一致；工程写入 ABC 乐谱时请改谱重编）。'
+      + '每次编曲记录在 project.takes（seed、保留段、段落签名）。',
       {
         project: { type: 'string', required: true },
         brief: { type: 'string', description: '一句话风格/情绪；会改变演奏原型（如「大合唱 wide」→anthem，「hard punk 冲」→16 分墙 drive，「emo 慢 半拍」→half）' },
         seed: { type: 'integer', description: '同一 seed 结果可复现；换 seed 等于换一首歌的动机、鼓型与音色' },
         track: { type: 'string', description: '只重生成某一轨（drums/bass/keys/gtr_lead/gtr_rhythm/vocal）' },
+        keep: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+          description: '段级保留（retake）：段 id 或角色名列表，如 ["intro1","verse2"] 或 "verse"；保留段的旧音符原样保留，其余段重编。可传 seed 控制新编部分' },
       },
       async (args) => engineCall('/v1/compose', args)),
+
+    tool('music_score', '符号链：先写乐谱（ABC 记谱），再按谱渲染。'
+      + 'action=get 导出/查看当前乐谱（和弦进行 + 主旋律 + 歌词音节，L:1/16 时值、K: 调号、M: 拍号；'
+      + '和弦可写 "Am" G7 等绝对名或罗马数字）；action=apply 把修改后的 ABC 写回工程并立即按谱写回人声旋律与和弦'
+      + '（之后 music_compose 的伴奏会跟着新和弦走，人声跟着新旋律走）；action=clear 切回自动编曲；'
+      + 'action=status 看当前模式。写回只接受与工程同调性（K:）同拍号（M:）的乐谱，长度不能超出总小节。',
+      {
+        project: { type: 'string', required: true },
+        action: { type: 'string', enum: ['get', 'apply', 'clear', 'status'], default: 'get' },
+        text: { type: 'string', description: 'apply：完整的 ABC 乐谱文本（也可用 file 指向工作区/工程里的 .abc）' },
+        file: { type: 'string', description: 'apply：ABC 文件路径（相对工程目录或绝对路径）' },
+        output: { type: 'string', description: 'get：另存一份 ABC 到指定路径（相对工程目录或绝对路径）' },
+        compose: { type: 'boolean', default: true, description: 'apply：写回后是否立即重编（默认 true）' },
+        seed: { type: 'integer', description: 'apply+compose：编曲随机种子，省略沿用工程 seed' },
+      },
+      async (args) => engineCall('/v1/score', args)),
+
+    tool('music_plan', '总谱：像改一份制作方案一样改整首歌（借鉴 ACE Music v1 Flash「先计划，再生成」）。'
+      + 'action=get 把工程导出成可读可改的 <工程>/plan.yaml（title/genre/tempo/key/meter/seed/brief、'
+      + 'vocal 音色、sections 段落的小节数/能量/罗马数字和弦/该段歌词）；改完 action=apply 校验后写回工程并立即重编：'
+      + '可见歌词、段落结构、和弦、调性速度拍号全部跟着变；chords 留空的段沿用自动和声，写了就按你写的进行；'
+      + 'action=reset 清掉自定义和弦并按当前工程重新生成 plan.yaml。校验失败会指出具体字段。',
+      {
+        project: { type: 'string', required: true },
+        action: { type: 'string', enum: ['get', 'apply', 'reset'], default: 'get' },
+        yaml: { type: 'string', description: 'apply：完整 plan.yaml 文本（也可用 file，或直接改工程里的 plan.yaml 后省略）' },
+        file: { type: 'string', description: 'apply：plan 文件路径（相对工程目录或绝对路径）' },
+        output: { type: 'string', description: 'get：另存一份 plan.yaml 到指定路径（相对工程目录或绝对路径）' },
+        compose: { type: 'boolean', default: true, description: 'apply：写回后是否立即重编（默认 true）' },
+        seed: { type: 'integer', description: 'apply+compose：编曲随机种子，省略沿用 plan 里的 seed' },
+      },
+      async (args) => engineCall('/v1/plan', args)),
+
+    tool('music_brief', '创作简报（Brief 契约）：把一句自然语言需求解析成结构化制作规格——先计划，再生成。'
+      + 'action=schema 看字段与取值（曲风/BPM/调性/拍号/小节/情绪修饰/主题/语言/音色/演唱风格）；'
+      + 'action=parse 解析文本（不建工程，返回 brief 与未识别的词）；action=validate 校验并给错误/警告；'
+      + 'action=create 按 brief 建工程（可 compose:true 立即编曲）；action=examples 列出内置例库；'
+      + 'action=getExample 按 id 取一条示例（含原始文本与解析后的 brief）。',
+      {
+        action: { type: 'string', enum: ['schema', 'parse', 'validate', 'create', 'examples', 'getExample'], default: 'schema' },
+        text: { type: 'string', description: '自然语言需求，如「城市流行 110bpm C大调 4/4 16小节 轻快 主题：雨夜便利店」' },
+        brief: { type: 'object', description: 'create/validate：结构化 brief（字段见 action=schema）' },
+        name: { type: 'string', description: 'create：工程名（省略由 title 派生）' },
+        id: { type: 'string', description: 'getExample：示例 id' },
+        seed: { type: 'integer', description: 'create：编曲种子' },
+        compose: { type: 'boolean', default: false, description: 'create：建好后立即跑一次 music_compose' },
+      },
+      async (args) => engineCall('/v1/brief', args)),
+
+    tool('music_refine', '多 pass 择优编曲（拟 ACE Music v1 Flash「先计划、再生成」后的多候选择优）：'
+      + '同一个 brief 生成多个带不同 seed 的候选 take，逐版读回 MIDI/标准审计/分层审计打分（硬扣分：'
+      + 'standards fail/warn + 分层 issue；软加分：旋律/和声/律动/分层四个子分），保留得分最高的一版并可按胜者 seed 原样重放。'
+      + '每版的分数、种子与胜者记录在 report/refine-v1.json 与 project.refine。',
+      {
+        project: { type: 'string', required: true },
+        passes: { type: 'integer', default: 4, description: '生成几个候选 take，1–8（默认 4）' },
+        seed: { type: 'integer', description: '基础种子；省略沿用工程 seed。pass 1 用它，其余按派生 seed' },
+        focus: { type: 'string', enum: ['balanced', 'vocal', 'groove', 'layers'], default: 'balanced',
+          description: '软分侧重：balanced 均衡 / vocal 偏旋律人声 / groove 偏节奏律动 / layers 偏编曲分层' },
+        keep: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+          description: '段级保留（同 music_compose keep；有 ABC 乐谱时会被拒绝）' },
+      },
+      async (args) => engineCall('/v1/refine', args)),
+
+    tool('music_qc', '成片质检（QC 体检）：对母带/混音/分轨量响度、真峰值、削波、响度范围、左右平衡、'
+      + '立体声相关度、DC 偏移、静音比例、频谱重心与各频段能量，并逐项对照交付目标给出 pass/warn/fail、'
+      + '问题列表、修改提示与 0–100 分；报告写到 report/qc.json。music_master 完成后会自动跑一次并把结果放在返回的 qc 字段。',
+      {
+        project: { type: 'string', required: true },
+        file: { type: 'string', description: '可选：要检查的音频（缺省取最新母带，否则混音/其它）' },
+        targetLufs: { type: 'number', description: '目标整体响度 LUFS（缺省按母带目标或 -14）' },
+        truePeak: { type: 'number', description: '目标真峰值上限 dBTP（缺省 -1.0）' },
+      },
+      async (args) => engineCall('/v1/qc', args)),
+
+    tool('music_studio', '四步制作台 Studio 的地址：浏览器打开就是「01 构思 → 02 规划 → 03 编曲 → 04 成片」的完整工作台'
+      + '（自然语言 brief 解析与例库、plan.yaml/ABC 乐谱编辑、多 pass refine 择优、一键出片与 QC 体检、成品试听）。'
+      + '页面由引擎直接供（/studio），单文件离线可开，刷新即生效。',
+      {
+        project: { type: 'string', description: '可选：直接打开某个工程（省略则打开最近工程或空白新建）' },
+      },
+      async (args) => {
+        await ensureEngine()
+        const port = cfg.enginePort
+        const base = `http://127.0.0.1:${port}/studio`
+        const proj = args.project ? String(args.project) : ''
+        const url = proj ? (base + '?project=' + encodeURIComponent(proj)) : base
+        return { ok: true, url, project: proj || null,
+          hint: '浏览器打开这个地址：01 构思用自然语言填 brief，02 改 plan.yaml/ABC，03 选版本数一键编曲择优，04 渲染→混音→母带并查看 QC' }
+      }),
 
     tool('music_render', '渲染：MIDI → 每轨 WAV（鼓走 FluidR3，旋律乐器走 GeneralUser，吉他再过真实箱体 IR）。',
       {
         project: { type: 'string', required: true },
         quality: { type: 'string', description: '预留：当前渲染链固定 48 kHz / 24-bit，传了不改变输出规格' },
-        only: { type: ['string', 'array'], items: { type: 'string' },
+        only: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
           description: '只重渲这几条轨（drums/bass/keys/pad/gtr_rhythm_l/gtr_rhythm_r）；改了一轨的谱面时别整首重渲' },
+        click: { type: 'boolean', default: false,
+          description: '顺带生成点击轨 audio/render-v1/click.wav（练唱/对拍用，不进混音）' },
+        countInBars: { type: 'integer', default: 1,
+          description: '点击轨前置数拍小节数，默认 1' },
       },
       async (args) => engineCall('/v1/render', args)),
 
@@ -394,8 +515,10 @@ export function apply(ctx, rawConfig) {
           description: '深分析时听写歌词候选；需要分轨与人声证据' },
         start: { type: 'string', description: '只深分析某一段的起点，如 "1:30" 或 90' },
         end: { type: 'string', description: '只深分析某一段的终点' },
+        async: { type: 'boolean', default: false,
+          description: 'true 时只入队并立刻返回 jobId，用 music_job get 查结果；长任务（人声/remix/整曲分析）建议开' },
       },
-      async (args) => engineCall('/v1/analyze', args)),
+      async (args) => engineOrJob('analyze', args)),
 
     tool('music_vocals', '人声：sing 按谱唱歌（肥鱼 SVS+RVC），speak 生成念白（TTS），'
       + 'import 把外部软件渲染好的干声导进工程（洛天依/ACE/Synthesizer V 都走这条路）。'
@@ -415,8 +538,10 @@ export function apply(ctx, rawConfig) {
         source: { type: 'string', description: 'import 时填：外部渲染的干声文件绝对路径（wav/flac/mp3）' },
         label: { type: 'string', description: 'import 时填：音色标签，如 洛天依' },
         align: { type: 'boolean', default: true, description: 'import 时是否按谱面把起唱延迟挪回去' },
+        async: { type: 'boolean', default: false,
+          description: 'true 时只入队并立刻返回 jobId，用 music_job get 查结果；长任务（人声/remix/整曲分析）建议开' },
       },
-      async (args) => engineCall('/v1/vocals', args)),
+      async (args) => engineOrJob('vocals', args)),
 
     tool('music_harmony', '和声编排（照 AI 翻唱里的「分和声」）：给主旋律按段落配和声，'
       + '写到 midi/vocal-harmony.mid 与 analysis/vocal-harmony-align.json，之后 music_vocals part=harmony 直接唱。'
@@ -490,6 +615,74 @@ export function apply(ctx, rawConfig) {
         serviceConfig: { type: 'string', description: '声音服务配置；省略则自动找' },
       },
       async (args) => engineCall('/v1/voicebanks', args)),
+
+    tool('music_vocal_score', '虚拟歌手编辑器的数据面（对标 Synthesizer V 的工作区）：'
+      + '把工程里的音符/歌词拆成声母韵母音素，逐音素改时长与力度，按音符写演唱参数'
+      + '（气声、张力、力度、真假声、共振峰、颤音、起音滑音、开口度…），画参数曲线，'
+      + '套演唱风格、retake 重生成种子、撤销。op=build 从 analysis/vocal-align.json 建谱；'
+      + 'op=get 看整份谱；op=status 看摘要。改完用 music_vocal_render 真的唱出来。'
+      + '配套界面：music_vocal_editor 拿地址。',
+      {
+        project: { type: 'string', required: true },
+        op: { type: 'string', enum: ['status', 'build', 'get', 'set', 'add', 'remove', 'phoneme',
+          'param', 'curve', 'style', 'retake', 'undo', 'export', 'import'], default: 'status' },
+        force: { type: 'boolean', description: 'build 时全量重建（丢手改）；默认合并保留手改' },
+        ids: { type: 'array', items: { type: 'string' }, description: '目标音符 id 列表' },
+        id: { type: 'string' }, note: { type: 'object', additionalProperties: true },
+        fields: { type: 'object', additionalProperties: true,
+          description: 'set：start/dur/midi/lyric/pinyin/section/line/seed' },
+        action: { type: 'string',
+          description: 'phoneme: split|merge|reshape|lock|gain|reset；curve: list|add|set|remove|clear|smooth|scale' },
+        index: { type: 'number' }, dur: { type: 'number' }, ratio: { type: 'number' },
+        gain: { type: 'number' }, lock: { type: 'boolean' },
+        params: { type: 'object', additionalProperties: true,
+          description: '音符级参数覆盖，值 null 表示删除该覆盖' },
+        lane: { type: 'string' }, points: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        t: { type: 'number' }, v: { type: 'number' }, factor: { type: 'number' },
+        amount: { type: 'number', description: 'style 强度 0..1' },
+        blend: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        save: { type: 'string', description: 'style 时存成用户预设的名字' },
+        path: { type: 'string', description: 'export/import 的 JSON 路径' },
+      },
+      async (args) => engineCall('/v1/vocal/score', args)),
+
+    tool('music_vocal_render', '按谱面重新合成歌声（真渲染，不是占位）：音素时值、气声、张力、'
+      + '力度、真假声、共振峰、颤音、滑音、开口度与所有曲线都生效；'
+      + 'mode=dry 只出干声，mix 再过真实感链，both 两份都出。'
+      + 'report 里有唱出音高偏差（cents）、起音误差（ms）、非周期度、LUFS 等可核查数字。'
+      + 'preview=true 只渲第一句，改动小的时候先用它试听。',
+      {
+        project: { type: 'string', required: true },
+        mode: { type: 'string', enum: ['dry', 'mix', 'both'], default: 'mix' },
+        section: { type: 'string' }, tag: { type: 'string' },
+        format: { type: 'string', enum: ['wav', 'flac'], default: 'wav' },
+        bitDepth: { type: 'number', enum: [16, 24, 32], default: 24 },
+        sampleRate: { type: 'number', default: 48000 },
+        seed: { type: 'number', description: '人声抖动种子；不给则用谱面里的 seed' },
+        usePhonemes: { type: 'boolean', default: true, description: 'false 时忽略音素时值，只按音符' },
+        withBreaths: { type: 'boolean', default: true },
+        preview: { type: 'boolean', default: false },
+      },
+      async (args) => engineCall('/v1/vocal/render', args)),
+
+    tool('music_vocal_editor', '虚拟歌手编辑器的地址：浏览器打开就是钢琴卷帘 + 音素条 + 参数曲线 + 表情板。'
+      + '页面由引擎直接供（/vocal/editor），刷新即生效，不用重新构建插件面板。',
+      {
+        project: { type: 'string', required: true },
+        style: { type: 'string', description: '顺带先套一个风格再打开（natural/ballad/power/cute）' },
+      },
+      async (args) => {
+        await ensureEngine()
+        const port = cfg.enginePort
+        let base = `http://127.0.0.1:${port}/vocal/editor?project=`
+        const proj = String(args.project)
+        if (args.style) {
+          await engineCall('/v1/vocal/score', { project: proj, op: 'style', id: args.style })
+        }
+        const url = base + encodeURIComponent(proj)
+        return { ok: true, url, project: proj,
+          hint: '浏览器打开这个地址；页面上改了谱面会立刻落盘，之后 music_vocal_render 直接唱' }
+      }),
 
     tool('music_automation', '自动化轨道：照 FL 的 automation clip，按小节画断点，让某个参数在歌里动起来。'
       + '参数支持 gain(dB)、pan(-1..1)、lowpass(Hz)、highpass(Hz)；track 写 master 就是总线推子。'
@@ -682,7 +875,7 @@ export function apply(ctx, rawConfig) {
         ab: { type: 'boolean', default: true, description: '生成同段落 A/B 对照（原声→调教）' },
         seed: { type: 'integer' },
       },
-      async (args) => engineCall('/v1/tune', args)),
+      async (args) => engineOrJob('tune', args)),
 
     tool('music_yutiao', '语调教：让唱歌的人声开口说话。按字的汉语声调重写音高线'
       + '（阴平平、阳平升、上声先降后升、去声降，句末疑问上扬、句内降调），'
@@ -715,8 +908,28 @@ export function apply(ctx, rawConfig) {
         source: { type: 'string', description: 'action=import 时必填：.svp/.vsqx 的绝对路径' },
         part: { type: 'string', enum: ['lead', 'harmony'], default: 'lead', description: '写主唱还是和声轨' },
         out: { type: 'string', description: 'export 时可指定输出路径；省略写 <工程>/export/<名字>.<格式>' },
+        params: { type: 'string', enum: ['auto', 'none'], default: 'none',
+          description: 'svp 导出时是否写入调教基线：auto=按段落角色写 tension/loudness/breathiness/voicing 曲线与颤音，none=只写音符' },
       },
       async (args) => engineCall('/v1/tunefile', args)),
+
+    tool('music_synthv', '用 Synthesizer V（Sharp / Studio 2 Pro）把工程渲成干声：导出 .svp（渲染面板的目录和文件名已经填好）→ 拉起编辑器 → 尽力自动点开「渲染」面板并点「导出为文件」→ 等 WAV。'
+      + '官方没有渲染 API，所以这一步是半自动：点不到按钮会返回 needManual，你在编辑器里点一次「导出为文件」，再跑 action=collect 收结果并复制到 audio/vocal/vocal-synthv.wav。'
+      + '声库（MEDIUM5 那 8 套）由编辑器读，插件不解密。action=status 只做检查。'
+      + '默认会在 .svp 里写一版调教基线（段落张力/响度/气声/发声曲线 + 颤音包络），打开就能在曲线上接着改。',
+      {
+        action: { type: 'string', enum: ['status', 'render', 'collect'], default: 'status',
+          description: 'status=查编辑器/声库/驱动脚本；render=导出并尝试自动渲染；collect=收已导出的 WAV 并登记回工程' },
+        project: { type: 'string', description: '工程名或路径（render/collect 必填）' },
+        outDir: { type: 'string', description: '输出目录，省略用 <工程>/export/synthv' },
+        timeout: { type: 'number', description: '等 WAV 的秒数，默认 240' },
+        autoClick: { type: 'boolean', default: true,
+          description: 'false 时只导出 .svp 并拉起编辑器，按钮留给你点' },
+        app: { type: 'string', description: '编辑器可执行文件的绝对路径，省略自动找 Sharp / Studio 2 Pro' },
+        params: { type: 'string', enum: ['auto', 'none'], default: 'auto',
+          description: 'auto=导出 .svp 时写一版调教基线（段落张力/响度/气声/发声 + 颤音包络），打开就能在曲线上改；none=只写音符' },
+      },
+      async (args) => engineCall('/v1/synthv', args)),
 
     tool('music_design', '作品方案：把一个工程做成能发出去的设计页（单文件 HTML），'
       + '版式与配色沿用 歸藏设计（dsh-guizang-design）的设计系统：瑞士风或杂志风、'
@@ -734,7 +947,7 @@ export function apply(ctx, rawConfig) {
         deep: { type: 'boolean', default: false,
           description: 'true 时再用 dsh-soundcheck 跑一次深分析，把真峰值/削波/分轨占比/结构变化补进方案' },
       },
-      async (args) => engineCall('/v1/design', args)),
+      async (args) => engineOrJob('design', args)),
 
     tool('music_mix', '自动混音：工程分轨或裸 stems → 粗混 + 指标 + MIX_NOTES。',
       {
@@ -746,7 +959,7 @@ export function apply(ctx, rawConfig) {
       },
       async (args) => engineCall('/v1/mix', args)),
 
-    tool('music_master', '母带：目标 LUFS/true peak；也接受 DAW 导出的 mixdown。',
+    tool('music_master', '母带：目标 LUFS/true peak；也接受 DAW 导出的 mixdown。母带落盘后自动做一次成片 QC，结果在返回的 qc 字段（verdict/score/summary/issues）。',
       {
         project: { type: 'string' },
         mix: { type: 'string' },
@@ -755,6 +968,12 @@ export function apply(ctx, rawConfig) {
         fadeOut: { type: 'number', description: '结尾淡出秒数（0 或不传＝不淡出）；上限为歌曲时长的一半' },
         preset: { type: 'string', enum: ['streaming', 'spotify', 'youtube', 'apple', 'podcast', 'loud'],
           description: '交付预设：streaming/spotify/youtube=-14 LUFS，apple/podcast=-16，podcast 峰值 -1.5，loud=-10；给了 targetLufs 以 targetLufs 为准' },
+        format: { type: 'string', enum: ['wav', 'flac', 'mp3'], description: '交付格式，默认 wav；flac 无损压缩，mp3 走 320k' },
+        bitDepth: { type: 'integer', enum: [16, 24, 32],
+          description: '位深，默认 24；16 默认开 TPDF 抖动，32 只对 wav 有效' },
+        dither: { type: 'boolean', description: '16-bit 抖动开关；不传时 16-bit 自动开' },
+        start: { type: 'number', description: '只导出这一段（秒，从 0 计）' },
+        end: { type: 'number', description: '导出的结束秒数' },
       },
       async (args) => engineCall('/v1/master', args)),
 
@@ -786,14 +1005,21 @@ export function apply(ctx, rawConfig) {
         seed: { type: 'integer' },
         backend: { type: 'string', enum: ['auto', 'demucs', 'center'],
           description: '分离后端：auto 有 Demucs 就用，center 是快速近似' },
+        async: { type: 'boolean', default: false,
+          description: 'true 时只入队并立刻返回 jobId，用 music_job get 查结果；长任务（人声/remix/整曲分析）建议开' },
       },
-      async (args) => engineCall('/v1/remix', args)),
+      async (args) => engineOrJob('remix', args)),
 
     tool('music_export', '导出 DAW 工程包：stems、MIDI、标记、歌词、MIX_NOTES/IMPORT；daw=reaper 时额外生成可直接打开的 session.rpp。',
       {
         project: { type: 'string', required: true },
         daw: { type: 'string', enum: ['generic', 'reaper'], default: 'generic' },
-        sampleRate: { type: 'integer' }, bitDepth: { type: 'integer' },
+        sampleRate: { type: 'integer', description: '8000–192000，默认 48000；会重采样' },
+        bitDepth: { type: 'integer', enum: [16, 24, 32], description: '默认 24；FLAC 不支持 32' },
+        format: { type: 'string', enum: ['wav', 'flac'], description: 'stems 格式，默认 wav；FLAC 更小' },
+        dither: { type: 'boolean', description: '16-bit 抖动开关；不传时 16-bit 自动开' },
+        start: { type: 'number', description: '只导出这一段（秒，从 0 计）' },
+        end: { type: 'number', description: '导出的结束秒数' },
       },
       async (args) => engineCall('/v1/export', args)),
 
@@ -822,11 +1048,38 @@ export function apply(ctx, rawConfig) {
         return r
       }),
 
-    tool('music_job', '查询/等待/取消长任务。',
-      { jobId: { type: 'string', required: true }, wait: { type: 'boolean' } },
-      async ({ jobId }) => {
+    tool('music_job', '长任务队列：submit 提交（立刻返回 jobId，人声/remix/整曲分析都该走这里）/ '
+      + 'get 查状态（可 wait 等一会儿）/ list 看最近任务 / cancel 取消。',
+      {
+        action: { type: 'string', enum: ['get', 'list', 'submit', 'cancel'], default: 'get' },
+        jobId: { type: 'string', description: 'get/cancel 的任务 id' },
+        type: { type: 'string',
+          description: 'submit 的任务类型：vocals/vocaldoctor/vocalfinish/tune/yutiao/remix/design/analyze/export/master/mix/render/compose' },
+        params: { type: 'object', additionalProperties: true, description: 'submit 时传给该接口的参数，例如 {project:"demo"} 或 {audio:"C:/x.wav", deep:true}' },
+        wait: { type: 'boolean', description: 'get 时最多阻塞等待 120 秒，等任务跑完再返回' },
+        limit: { type: 'integer', description: 'list 返回几条，默认 20' },
+      },
+      async (args = {}) => {
         await ensureEngine()
-        return httpJson(cfg.enginePort, 'GET', `/v1/jobs/${encodeURIComponent(jobId)}`)
+        const action = args.action || (args.jobId ? 'get' : 'list')
+        if (action === 'submit') {
+          if (!args.type) throw new Error('submit 需要 type（如 vocals / remix / analyze）')
+          return httpJson(cfg.enginePort, 'POST', '/v1/jobs', {
+            type: args.type, params: args.params || {},
+          })
+        }
+        if (action === 'list') {
+          const q = args.limit ? `?limit=${encodeURIComponent(args.limit)}` : ''
+          return httpJson(cfg.enginePort, 'GET', `/v1/jobs${q}`)
+        }
+        if (!args.jobId) throw new Error(`${action} 需要 jobId`)
+        if (action === 'cancel') {
+          return httpJson(cfg.enginePort, 'DELETE', `/v1/jobs/${encodeURIComponent(args.jobId)}`)
+        }
+        const q = args.wait ? '?wait=120' : ''
+        return httpJson(cfg.enginePort, 'GET',
+          `/v1/jobs/${encodeURIComponent(args.jobId)}${q}`,
+          undefined, { timeoutMs: args.wait ? 150_000 : 30_000 })
       }),
   ]
 

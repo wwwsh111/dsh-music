@@ -7,7 +7,7 @@
 
 隔离区放在**另一块盘**（--trash-dir X:\\_music_trash，X ≠ 工程所在盘）时，文件是复制后删除，
 原盘空间当场腾出来，同时还能 --restore —— 这是「既省空间又能反悔」的唯一办法。
-注意工程根常常是 junction（例如 C:\\Users\\你的用户名\\Music 指向另一块盘），
+注意工程根常常是 junction（本机 C:\\Users\\Administrator\\Music → D:\\CDriveMoved\\Music），
 默认隔离区 <root>\\_trash 与工程**同盘**，此时 --apply 只是改目录项、不释放空间，必须再 --purge。
 
 分类（宁可少删，绝不误删）：

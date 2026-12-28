@@ -7,18 +7,19 @@ token 文件读不到浏览器里，而引擎只绑 127.0.0.1，所以这几条�
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
 from .config import ROOT
 from .genres import list_genres
-from .project import load_project, save_project, create_project, list_projects
+from .project import beats_per_bar, load_project, save_project, create_project, list_projects
 from .util import key_name, parse_key
 
 VOICES = ["feiyu"]
 KEY_CHOICES = ["C", "G", "D", "A", "E", "F", "Bb", "Eb", "Am", "Em", "Bm", "F#m",
                "Cm", "Gm", "Dm"]
-METER_CHOICES = ["4/4", "3/4", "6/8"]
+METER_CHOICES = ["4/4", "3/4", "2/4", "6/8", "12/8"]
 
 
 def _resolve(name):
@@ -26,6 +27,8 @@ def _resolve(name):
     if not name:
         return None
     p = Path(str(name))
+    if p.is_file() and p.name == "project.json":
+        return p.parent
     if (p / "project.json").exists():
         return p
     cand = ROOT / str(name)
@@ -46,12 +49,44 @@ def _newest():
 
 
 def _bars(project):
-    return sum(int(s.get("bars") or 0) for s in project.get("sections") or [])
+    return int(project.get("bars") or 0) or sum(
+        int(s.get("bars") or 0) for s in project.get("sections") or [])
+
+
+def audio_path(project_name, rel):
+    """工程内的相对音频路径 → 绝对路径；跑出工程目录就拒绝。
+
+    面板要能听渲染出来的分轨和母带，但不能变成任意文件读取器。
+    """
+    base = _resolve(project_name) if project_name else _newest()
+    if base is None:
+        raise ValueError("还没有工程")
+    rel = str(rel or "").strip().replace("\\", "/").lstrip("/")
+    if not rel:
+        raise ValueError("缺少 file")
+    root = Path(base).resolve()
+    target = (root / rel).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"不许读工程外面：{rel}")
+    if not target.is_file():
+        raise ValueError(f"没有这个文件：{rel}")
+    return target
 
 
 def snapshot(path):
     project = load_project(path)
     tracks = project.get("tracks") or []
+    # 上一次混音报告里的每轨电平：面板用它画静态电平条（不是实时表，
+    # 播放时仍要靠浏览器自己算；这里只回答「这轨大概多响」）。
+    levels = {}
+    try:
+        rep = Path(path).parent / "report" / "mix-v1.json"
+        if rep.is_file():
+            data = json.loads(rep.read_text(encoding="utf-8"))
+            levels = {k: {"rms": v.get("rms"), "peak": v.get("peak")}
+                      for k, v in (data.get("stems") or {}).items()}
+    except Exception:
+        levels = {}
     return {
         "project": str(path),
         "id": project.get("id"),
@@ -60,6 +95,7 @@ def snapshot(path):
         "tempo": project.get("tempo"),
         "key": key_name(project.get("key") or {"tonic": "C", "pc": 0, "mode": "major"}),
         "meter": project.get("meter"),
+        "beatsPerBar": beats_per_bar(project),
         "bars": _bars(project),
         "seed": project.get("seed"),
         "vocal": {
@@ -68,6 +104,9 @@ def snapshot(path):
             "hasLyrics": bool((project.get("vocal") or {}).get("lyrics")),
         },
         "tracks": [{"id": t.get("id"), "bus": t.get("bus"),
+                    "mute": bool(t.get("mute")), "solo": bool(t.get("solo")),
+                    "gainDb": t.get("gainDb"), "pan": t.get("pan"),
+                    "level": levels.get(t.get("id")),
                     "fxChain": [f.get("type") for f in (t.get("fxChain") or [])],
                     "send": t.get("send") or {}} for t in tracks],
         "buses": project.get("buses") or [],
@@ -130,7 +169,8 @@ def quick(args):
         name = args.get("name") or f"panel-{genre}-{int(time.time()) % 10000}"
         made = create_project(name=name, genre=genre,
                               bpm=args.get("bpm"), key=args.get("key"),
-                              bars=args.get("bars"))
+                              bars=args.get("bars"),
+                              meter=args.get("meter") or "4/4")
         path = Path(made["project"])
         project = made["data"]
         if voice:
@@ -183,9 +223,66 @@ def act(args):
     """代跑动作：compose / render / mix / master / compare。都在引擎进程里做。"""
     args = args or {}
     op = (args.get("op") or "").strip()
-    path = _resolve(args.get("project")) if args.get("project") else _newest()
+    try:
+        path = _resolve(args.get("project")) if args.get("project") else _newest()
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
     if path is None:
         return {"ok": False, "error": "还没有工程"}
+    if op == "track":
+        # 混音台的单轨开关：mute / solo / 推子。只改工程，不重渲；
+        # 下次 mix 才生效（和 DAW 里改完推子再导出是一个道理）。
+        project = load_project(path)
+        tid = (args.get("track") or "").strip()
+        tr = next((t for t in project.get("tracks") or [] if t.get("id") == tid), None)
+        if tr is None:
+            return {"ok": False, "error": f"没有这条轨：{tid or '（空）'}"}
+        if "mute" in args:
+            tr["mute"] = bool(args.get("mute"))
+        if "solo" in args:
+            tr["solo"] = bool(args.get("solo"))
+        if "gainDb" in args:
+            try:
+                g = float(args.get("gainDb"))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "gainDb 要是数字"}
+            if not -60.0 <= g <= 12.0:
+                return {"ok": False, "error": "增益范围是 -60 到 +12 dB"}
+            tr["gainDb"] = round(g, 1)
+        if "pan" in args:
+            try:
+                pv = float(args.get("pan"))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "pan 要是数字"}
+            if not -1.0 <= pv <= 1.0:
+                return {"ok": False, "error": "pan 范围是 -1 到 1"}
+            tr["pan"] = round(pv, 2)
+        save_project(path, project)
+        out = state({"project": str(path)})
+        out["note"] = f"{tid}：" + "、".join(
+            f"{k}={tr.get(k)}" for k in ("mute", "solo", "gainDb", "pan") if k in args)
+        return out
+    if op == "notes":
+        # 钢琴卷帘：面板的读/写都转给 pianoroll.edit。
+        # 面板只传 track 与 noteOp，其余参数按白名单转发，避免把 op/project 混进 kw。
+        from . import pianoroll as roll_mod
+
+        tid = (args.get("track") or "").strip()
+        if not tid:
+            return {"ok": False, "error": "notes 需要 track"}
+        sub = (args.get("noteOp") or "get").strip()
+        kw = {k: args[k] for k in
+              ("grid", "strength", "durations", "timingMs", "velocity", "semitones",
+               "barDelta", "beatDelta", "pitchDelta", "value", "scale", "seed")
+              if k in args}
+        if sub == "humanize" and "velocity" not in kw:
+            kw["velocity"] = 10.0
+        try:
+            res = roll_mod.edit(path, tid, op=sub, notes=args.get("notes"),
+                                sel=args.get("sel"), **kw)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "roll": res, "changed": res.get("changed", 0)}
     if op == "compose":
         from . import compose as compose_mod
 
@@ -196,7 +293,9 @@ def act(args):
     if op == "render":
         from . import render as render_mod
 
-        res = render_mod.render(path, args.get("quality"))
+        res = render_mod.render(path, args.get("quality"),
+                                click=bool(args.get("click")),
+                                count_in_bars=args.get("countInBars", 1))
         out = {"ok": True, "result": res}
         out.update(state({"project": str(path)}))
         return out

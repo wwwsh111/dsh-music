@@ -25,6 +25,7 @@ import math
 
 import numpy as np
 
+from .project import beats_per_bar
 from .util import jdump, jload  # noqa: F401  (与其它模块保持一致的导入面)
 
 PARAMS = {
@@ -44,7 +45,7 @@ def load_lanes(project):
 
 def _bar_seconds(project):
     bpm = float((project or {}).get("tempo") or 120.0)
-    return BEATS_PER_BAR * 60.0 / max(bpm, 1.0)
+    return beats_per_bar(project) * 60.0 / max(bpm, 1.0)
 
 
 def _sorted_points(lane):

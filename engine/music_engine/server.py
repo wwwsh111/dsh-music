@@ -3,18 +3,25 @@ import json
 import os
 import shutil
 import sys
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from . import genres as genres_mod
 from . import lyrics as lyrics_mod
+from . import standards as standards_mod
 from . import compose as compose_mod
+from . import abcscore as abcscore_mod
+from . import planner as planner_mod
 from . import render as render_mod
 from . import mix as mix_mod
 from . import master as master_mod
 from . import denoise as denoise_mod
+from . import click as click_mod
+from . import jobs as jobs_mod
 from . import export as export_mod
 from . import vocals as vocals_mod
 from . import preview as preview_mod
@@ -37,6 +44,15 @@ from . import library as library_mod
 from .config import ROOT, SOUNDFONT, TOKEN
 from .project import create_project, list_projects, load_project
 from .util import jload
+
+
+def _lazy(name):
+    """按需载入可选模块：文件缺失时给出明确错误，而不是让整个引擎起不来。"""
+    import importlib
+    try:
+        return importlib.import_module("." + name, __package__)
+    except ModuleNotFoundError as exc:
+        raise ValueError(f"模块 {name} 尚未安装，缺少 engine/music_engine/{name}.py（{exc}）") from exc
 
 
 def _doctor():
@@ -78,16 +94,29 @@ def _projects(args):
         p = _resolve_project(args.get("project"))
         return {"ok": True, "project": str(p), "data": load_project(p)}
     res = create_project(name=args.get("name"), genre=args.get("genre") or "citypop",
-                         bpm=args.get("bpm"), key=args.get("key"), bars=args.get("bars"))
+                         bpm=args.get("bpm"), key=args.get("key"), bars=args.get("bars"),
+                         meter=args.get("meter") or "4/4")
     return res
 
 
 def _lyrics(args):
     p = _resolve_project(args.get("project"))
     text = args.get("text") or ""
+    # 出厂标准随每次校验一起返回：该段写几句、每句几字、哪里不合格。
     if (args.get("op") or "set") == "validate":
-        return {"ok": True, **lyrics_mod.validate_text(text)}
-    return lyrics_mod.set_lyrics(p, text, args.get("section"))
+        res = {"ok": True, **lyrics_mod.validate_text(
+            text, bpm=args.get("bpm"), meter=args.get("meter"))}
+    else:
+        res = lyrics_mod.set_lyrics(p, text, args.get("section"),
+                                    bpm=args.get("bpm"), meter=args.get("meter"))
+    try:
+        from .project import load_project
+        project = load_project(p)
+        res["lyricPlan"] = standards_mod.lyric_plan(project)
+    except Exception:
+        res["lyricPlan"] = []
+    res["standard"] = standards_mod.check_lyrics(None, text)
+    return res
 
 
 def _todo(name):
@@ -132,7 +161,28 @@ def _tunefile(a):
                                         a.get("source"),
                                         part=a.get("part") or "lead")
     return tunefile_mod.export_tune(_resolve_project(a.get("project")),
-                                    a.get("format") or "svp", a.get("out"))
+                                    a.get("format") or "svp", a.get("out"),
+                                    params=a.get("params"))
+
+
+def _synthv(a):
+    # Synthesizer V 半自动桥：导出 .svp、拉起编辑器、尽力点渲染、等 WAV
+    from . import synthv as synthv_mod
+    action = (a.get("action") or "status").lower()
+    if action == "status":
+        return synthv_mod.status()
+    if action == "collect":
+        return synthv_mod.collect(_resolve_project(a.get("project")), a.get("outDir"))
+    param_mode = a.get("params")
+    if param_mode is None:
+        param_mode = "auto"
+    return synthv_mod.render(_resolve_project(a.get("project")),
+                             out_dir=a.get("outDir"),
+                             timeout=int(a.get("timeout") or 240),
+                             auto_click=bool(a.get("autoClick", True)),
+                             app=a.get("app"),
+                             params=param_mode)
+
 
 
 def _harmony(a):
@@ -183,23 +233,189 @@ def _vocalfinish(a):
                              dry_run=bool(a.get("dryRun")))
 
 
+def _vocal_score(a):
+    """虚拟歌手编辑器的数据面：读谱、改音符/音素/参数/曲线、retake、undo。
+
+    op 语义见 docs/vocal-editor.md。所有写操作都会原子落盘并自增 revision，
+    界面上「保存」= 一次空 op，撤销 = op=undo。
+    """
+    from . import vocalscore as score_mod
+    proj = _resolve_project(a.get("project"))
+    op = (a.get("op") or "status").lower()
+    if op == "status":
+        sc = score_mod.load(proj)
+        if sc is None:
+            return {"ok": True, "project": str(proj), "exists": False,
+                    "hint": "先跑 op=build，从 analysis/vocal-align.json 生成谱面"}
+        return {"ok": True, "project": str(proj), "exists": True, **score_mod.summary(sc)}
+    if op == "get":
+        sc = score_mod.load(proj)
+        if sc is None:
+            raise ValueError("还没有谱面：先跑 op=build")
+        return {"ok": True, "project": str(proj), "score": sc}
+    kw = {k: v for k, v in a.items() if k not in ("project", "op")}
+    # edit() 自己校验并抛出中文错误；这里不要再包一层，错误文本要原样给界面
+    return score_mod.edit(proj, op, **kw)
+
+
+def _vocal_render(a):
+    """按当前谱面重新合成歌声：音素时值、参数、曲线全部生效，输出 wav/flac。"""
+    from . import vocalrender as render_mod
+    proj = _resolve_project(a.get("project"))
+    mode = (a.get("mode") or "mix").lower()
+    if mode not in ("dry", "mix", "both"):
+        raise ValueError("mode 只能是 dry / mix / both")
+    res = render_mod.render(
+        proj,
+        section=a.get("section"),
+        mode=mode,
+        sample_rate=int(a.get("sampleRate") or 48000),
+        bit_depth=int(a.get("bitDepth") or 24),
+        fmt=(a.get("format") or "wav").lower(),
+        tag=a.get("tag"),
+        seed=a.get("seed"),
+        use_phonemes=a.get("usePhonemes", True),
+        with_breaths=a.get("withBreaths", True),
+        preview=bool(a.get("preview")),
+    )
+    # 返回工程相对路径：工程目录可能在 D: 上（junction），绝对路径到界面里拼 URL 会失效
+    return _relpaths(res, proj)
+
+
+def _relpaths(res, proj):
+    """把 render 结果里的绝对路径换成工程相对路径（realpath 消掉 junction/符号链接差异）。"""
+    import os as _os
+    try:
+        root = _os.path.realpath(str(proj))
+    except OSError:
+        root = str(proj)
+
+    def one(p):
+        if not isinstance(p, str) or not p:
+            return p
+        try:
+            rel = _os.path.relpath(_os.path.realpath(p), root)
+        except OSError:
+            return p
+        if rel.startswith(".."):
+            return p
+        return rel.replace("\\", "/")
+
+    if isinstance(res, dict):
+        for k in ("dry", "mix", "file", "report", "reportPath"):
+            if k in res:
+                res[k] = one(res[k])
+        if isinstance(res.get("files"), list):
+            res["files"] = [one(p) for p in res["files"]]
+        # 界面要整份报告（含 warnings）：report 这个键是路径（旧约定），另给 reportData
+        if isinstance(res.get("report"), str) and "reportData" not in res:
+            try:
+                import json as _json
+                rp = Path(res["report"])
+                if not rp.is_absolute():
+                    rp = Path(proj) / rp
+                res["reportData"] = _json.loads(rp.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return res
+
+
+def _vocal_editor_page(self):
+    """单文件编辑器页面：引擎直接供，不走插件面板的构建链，刷新即生效。"""
+    page = Path(__file__).with_name("vocal_editor.html")
+    if not page.is_file():
+        self._send(404, {"ok": False, "error": "缺少 vocal_editor.html"})
+        return
+    body = page.read_bytes()
+    self.send_response(200)
+    self.send_header("content-type", "text/html; charset=utf-8")
+    self.send_header("content-length", str(len(body)))
+    self.send_header("cache-control", "no-store")
+    self.end_headers()
+    self.wfile.write(body)
+
+
+def _studio_page(self):
+    """四步制作台（studio.html）：引擎直接供的单文件页面，离线无外部依赖，刷新即生效。"""
+    page = Path(__file__).with_name("studio.html")
+    if not page.is_file():
+        self._send(404, {"ok": False, "error": "缺少 studio.html"})
+        return
+    body = page.read_bytes()
+    self.send_response(200)
+    self.send_header("content-type", "text/html; charset=utf-8")
+    self.send_header("content-length", str(len(body)))
+    self.send_header("cache-control", "no-store")
+    self.end_headers()
+    self.wfile.write(body)
+
+
+def _vocal_styles(a):
+    """声库演唱风格与用户预设：内置四套（与 music_tune 同一套映射）+ 工程里存的预设。"""
+    from . import vocalscore as score_mod
+    proj = _resolve_project(a.get("project")) if a.get("project") else None
+    sc = score_mod.load(proj) if proj is not None else None
+    return {"ok": True, "styles": score_mod.style_list(),
+            "presets": (sc or {}).get("presets") or {}}
+
+
+def _vocal_audio(self):
+    """编辑器试听：只读当前工程目录内的音频，路径越界一律拒绝。"""
+    q = parse_qs(urlparse(self.path).query)
+    try:
+        p = panel_mod.audio_path(q.get("project", [None])[0], q.get("file", [None])[0])
+    except ValueError as e:
+        self._send(404, {"ok": False, "error": str(e)})
+        return
+    import mimetypes
+    self._send_file(p, mimetypes.guess_type(p.name)[0] or "application/octet-stream")
+
+
 ROUTES = {
+    "/v1/vocal/score": _vocal_score,
+    "/v1/vocal/render": _vocal_render,
+    "/v1/vocal/styles": _vocal_styles,
     "/v1/doctor": lambda a: _doctor(),
     "/v1/genres": lambda a: (genres_mod.get_genre(a["id"]) if a.get("id") and a.get("op") == "get"
                              else {"ok": True, "genres": genres_mod.list_genres()}),
     "/v1/projects": _projects,
     "/v1/lyrics": _lyrics,
     "/v1/compose": lambda a: compose_mod.compose(_resolve_project(a.get("project")),
-                                                 seed=a.get("seed"), track=a.get("track")),
+                                                 seed=a.get("seed"), track=a.get("track"),
+                                                 keep=a.get("keep") or a.get("keepSections")),
+    # 符号链：先写 ABC 乐谱，再让 compose 按谱渲染（get/apply/clear/status）
+    "/v1/score": lambda a: abcscore_mod.score_action(_resolve_project(a.get("project")), a),
+    # 总谱：可读可改的 plan.yaml（get/apply/reset）——先计划，再生成
+    "/v1/plan": lambda a: planner_mod.plan_action(_resolve_project(a.get("project")), a),
+    # 创作简报（brief 契约）：schema/parse/validate/create/examples/getExample
+    "/v1/brief": lambda a: _lazy("brief").brief_action(a),
+    # 多 pass 择优编曲（先计划、再生成、量分选优）
+    "/v1/refine": lambda a: _lazy("refine").refine(_resolve_project(a.get("project")),
+                                                  passes=a.get("passes", 4), seed=a.get("seed"),
+                                                  focus=a.get("focus") or "balanced",
+                                                  keep=a.get("keep") or a.get("keepSections")),
+    # 成片质检（QC 体检报告）
+    "/v1/qc": lambda a: _lazy("qc").qc(_resolve_project(a.get("project")), file=a.get("file"),
+                                      target_lufs=a.get("targetLufs"), true_peak=a.get("truePeak"),
+                                      write=True),
     "/v1/render": lambda a: render_mod.render(_resolve_project(a.get("project")), a.get("quality"),
-                                              only=a.get("only")),
+                                              only=a.get("only"), click=bool(a.get("click")),
+                                              count_in_bars=a.get("countInBars", 1)),
+    "/v1/click": lambda a: click_mod.write(_resolve_project(a.get("project")),
+                                            sr=int(a.get("sampleRate") or 48000),
+                                            count_in_bars=a.get("countInBars", 1),
+                                            gain_db=float(a.get("gainDb", -12.0))),
     "/v1/mix": lambda a: mix_mod.mix(project_path=(_resolve_project(a["project"]) if a.get("project") else None),
                                      stems=a.get("stems"), preset=a.get("preset"),
                                      reference=a.get("reference"), target_lufs=a.get("targetLufs")),
     "/v1/master": lambda a: master_mod.master(project_path=(_resolve_project(a["project"]) if a.get("project") else None),
                                               mix_path=a.get("mix"), target_lufs=a.get("targetLufs"),
                                               true_peak=a.get("truePeak", -1.0), preset=a.get("preset"),
-                                              fade_out=a.get("fadeOut")),
+                                              fade_out=a.get("fadeOut"),
+                                              fmt=a.get("format") or "wav",
+                                              bit_depth=a.get("bitDepth") or 24,
+                                              dither=a.get("dither"),
+                                              start=a.get("start"), end=a.get("end")),
     "/v1/denoise": lambda a: denoise_mod.denoise(a["audio"], output=a.get("output"),
                                                   noise=a.get("noise"),
                                                   sr=int(a.get("sampleRate") or 48000),
@@ -209,13 +425,17 @@ ROUTES = {
     "/v1/export": lambda a: export_mod.export(_resolve_project(a.get("project")),
                                               a.get("daw") or "generic",
                                               a.get("sampleRate") or 48000,
-                                              a.get("bitDepth") or 24),
+                                              a.get("bitDepth") or 24,
+                                              fmt=a.get("format") or "wav",
+                                              dither=a.get("dither"),
+                                              start_sec=a.get("start"), end_sec=a.get("end")),
     "/v1/vocals": _vocals,
     "/v1/harmony": _harmony,
     "/v1/vocaldoctor": _vocaldoctor,
     "/v1/vocalfinish": _vocalfinish,
     "/v1/yutiao": _yutiao,
     "/v1/tunefile": _tunefile,
+    "/v1/synthv": _synthv,
     "/v1/analyze": lambda a: analyze_mod.analyze(a.get("audio"), a.get("stems") or "off",
                                                 a.get("targetBpm"), a.get("targetKey"),
                                                 deep=bool(a.get("deep")), asr=a.get("asr"),
@@ -282,6 +502,17 @@ ROUTES = {
     "/v1/panel/act": lambda a: panel_mod.act(a),
     "/v1/panel/bus": lambda a: panel_mod.bus(a),
     "/v1/panel/library": lambda a: panel_mod.library(a),
+    "/v1/panel/brief": lambda a: _lazy("brief").brief_action(a),
+    "/v1/panel/plan": lambda a: planner_mod.plan_action(_resolve_project(a.get("project")), a),
+    "/v1/panel/score": lambda a: abcscore_mod.score_action(_resolve_project(a.get("project")), a),
+    "/v1/panel/refine": lambda a: _lazy("refine").refine(_resolve_project(a.get("project")),
+                                                         passes=a.get("passes", 4),
+                                                         seed=a.get("seed"),
+                                                         focus=a.get("focus") or "balanced",
+                                                         keep=a.get("keep") or a.get("keepSections")),
+    "/v1/panel/qc": lambda a: _lazy("qc").qc(_resolve_project(a.get("project")), file=a.get("file"),
+                                             target_lufs=a.get("targetLufs"),
+                                             true_peak=a.get("truePeak"), write=True),
     "/v1/fx": lambda a: fxchain_mod.edit(_resolve_project(a.get("project")),
                                          a.get("op") or "list",
                                          track=a.get("track"), chain=a.get("chain"),
@@ -315,10 +546,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("access-control-allow-origin", origin)
             self.send_header("vary", "Origin")
             self.send_header("access-control-allow-headers", "content-type")
-            self.send_header("access-control-allow-methods", "GET, POST, OPTIONS")
+            self.send_header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
             self.send_header("access-control-max-age", "600")
         self.end_headers()
         self.wfile.write(body)
+
+    def _path_only(self):
+        return urlparse(self.path).path
 
     def _origin(self):
         """只认本机界面：回环 Origin，以及桌面壳（dsh-app://app）。
@@ -342,8 +576,14 @@ class Handler(BaseHTTPRequestHandler):
         return raw if host in ("127.0.0.1", "localhost", "::1") else ""
 
     def _panel_path(self):
-        """面板和音效库接口都算「本机界面」：库里要能直接播音频、点星标。"""
-        return self.path.startswith("/v1/panel/") or self.path.startswith("/v1/library/")
+        """面板和音效库接口都算「本机界面」：库里要能直接播音频、点星标。
+
+        人声编辑器是引擎自己供的单文件页面（/vocal/editor），同源请求，
+        同样按本机界面放行，否则界面上每个动作都要带 token。
+        """
+        return (self.path.startswith("/v1/panel/") or self.path.startswith("/v1/library/")
+                or self.path.startswith("/v1/vocal/") or self.path.startswith("/vocal/")
+                or self.path == "/studio" or self.path.startswith("/studio?"))
 
     def _panel_allowed(self):
         """面板接口免 token：没有 Origin（curl / 同进程）放行，有 Origin 必须是回环。
@@ -429,8 +669,25 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send(404, {"ok": False, "error": str(e)})
             return
-        size = p.stat().st_size
         ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+        self._send_file(p, ctype)
+
+    def _serve_panel_audio(self):
+        """工程内的音频（分轨 / 母带 / click）按 Range 送出去给面板试听。"""
+        import mimetypes
+        from urllib.parse import parse_qs, urlparse
+
+        q = parse_qs(urlparse(self.path).query)
+        try:
+            p = panel_mod.audio_path(q.get("project", [None])[0], q.get("file", [None])[0])
+        except ValueError as e:
+            self._send(404, {"ok": False, "error": str(e)})
+            return
+        ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+        self._send_file(p, ctype)
+
+    def _send_file(self, p, ctype):
+        size = p.stat().st_size
         start, end, code = 0, max(0, size - 1), 200
         rng = (self.headers.get("range") or "").strip()
         if rng.startswith("bytes="):
@@ -492,8 +749,78 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/library/audio"):
             self._serve_audio()
             return
+        if self.path.startswith("/v1/vocal/audio"):
+            _vocal_audio(self)
+            return
+        if self._path_only() == "/vocal/editor":
+            _vocal_editor_page(self)
+            return
+        if self._path_only() == "/studio":
+            _studio_page(self)
+            return
+        if self._path_only() == "/v1/vocal/score":
+            # GET 版：界面首屏只读一次，不必先 POST
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                self._send(200, _vocal_score({"project": (q.get("project") or [None])[0],
+                                              "op": (q.get("op") or ["get"])[0]}))
+            except ValueError as e:
+                self._send(400, {"ok": False, "error": str(e)})
+            except Exception as e:  # noqa: BLE001 —— 界面要看到原文，不要 500 空响应
+                self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+            return
+        if self._path_only() == "/v1/vocal/styles":
+            # GET 版：界面首屏要拿风格下拉，和 score 一样走只读
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                self._send(200, _vocal_styles({"project": (q.get("project") or [None])[0]}))
+            except ValueError as e:
+                self._send(400, {"ok": False, "error": str(e)})
+            except Exception as e:  # noqa: BLE001
+                self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+            return
+        if self.path.startswith("/v1/panel/audio"):
+            self._serve_panel_audio()
+            return
+        if self._path_only() == "/v1/jobs":
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                limit = int((q.get("limit") or ["20"])[0])
+            except ValueError:
+                limit = 20
+            self._send(200, {"ok": True, "jobs": jobs_mod.list_jobs(limit)})
+            return
         if self.path.startswith("/v1/jobs/"):
-            self._send(404, {"ok": False, "error": "同步接口下没有该任务；长任务请等待返回"})
+            jid = self._path_only()[len("/v1/jobs/"):].strip("/")
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                wait_s = min(120.0, max(0.0, float((q.get("wait") or ["0"])[0])))
+            except ValueError:
+                wait_s = 0.0
+            deadline = time.time() + wait_s
+            job = jobs_mod.get(jid)
+            while job is not None and wait_s > 0 and job["state"] in ("queued", "running") \
+                    and time.time() < deadline:
+                time.sleep(0.25)
+                job = jobs_mod.get(jid)
+            if job is None:
+                self._send(404, {"ok": False, "error": f"没有这个任务：{jid}"})
+            else:
+                self._send(200, {"ok": True, "job": job})
+            return
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def do_DELETE(self):
+        if not self._auth():
+            self._send(401, {"ok": False, "error": "unauthorized"})
+            return
+        if self._path_only().startswith("/v1/jobs/"):
+            jid = self._path_only()[len("/v1/jobs/"):].strip("/")
+            job = jobs_mod.cancel(jid)
+            if job is None:
+                self._send(404, {"ok": False, "error": f"没有这个任务：{jid}"})
+            else:
+                self._send(200, {"ok": True, "job": job})
             return
         self._send(404, {"ok": False, "error": "not found"})
 
@@ -505,11 +832,28 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("content-length") or 0)
             raw = self.rfile.read(length) if length else b"{}"
             args = json.loads(raw.decode("utf-8") or "{}")
+            if self._path_only() == "/v1/jobs":
+                kind = str(args.get("type") or "").strip()
+                params = args.get("params")
+                if params is None:
+                    params = {k: v for k, v in args.items() if k not in ("type", "params")}
+                if not isinstance(params, dict):
+                    self._send(400, {"ok": False, "error": "params 要是对象"})
+                    return
+                route = ROUTES.get("/v1/" + kind) if kind in jobs_mod.SUBMITTABLE else None
+                if route is None:
+                    self._send(400, {"ok": False, "error":
+                                     f"不支持的任务类型：{kind or '（空）'}；可用："
+                                     + ", ".join(sorted(jobs_mod.SUBMITTABLE))})
+                    return
+                job = jobs_mod.submit(kind, lambda: route(params), params)
+                self._send(202, {"ok": True, "jobId": job["id"], "job": job})
+                return
             if self.path.startswith("/v1/library/"):
                 op = self.path[len("/v1/library/"):].strip("/")
                 self._send(200, library_mod.dispatch(op, args))
                 return
-            route = ROUTES.get(self.path)
+            route = ROUTES.get(self._path_only())
             if not route:
                 self._send(404, {"ok": False, "error": f"未知接口 {self.path}"})
                 return

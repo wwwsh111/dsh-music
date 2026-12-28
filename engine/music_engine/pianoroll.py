@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from . import midilib
-from .project import load_project, save_project
+from .project import beats_per_bar, load_project, save_project
 
 
 def _track(project, tid):
@@ -25,7 +25,7 @@ def _midi_path(base, tr):
 
 def _total_seconds(project):
     bars = sum(int(s.get("bars", 0)) for s in project.get("sections") or [])
-    return bars * 4 * 60.0 / float(project.get("tempo") or 120)
+    return bars * beats_per_bar(project) * 60.0 / float(project.get("tempo") or 120)
 
 
 def _load(project, base, tid):
@@ -79,13 +79,16 @@ def edit(project_path, tid, op="get", notes=None, sel=None, **kw):
     if base.is_file():
         base = base.parent
     bpm = float(project.get("tempo") or 120)
+    meter = beats_per_bar(project)
     tr, path, raw, meta = _load(project, base, tid)
     bars_notes = midilib.to_bars(raw, bpm)
     for i, n in enumerate(bars_notes):
         n["index"] = i
 
     if op == "get":
-        return {"ok": True, "track": tid, "tempo": bpm,
+        return {"ok": True, "track": tid, "tempo": bpm, "meter": project.get("meter") or "4/4",
+                "beatsPerBar": meter,
+                "bars": sum(int(s.get("bars", 0)) for s in project.get("sections") or []),
                 "totalBars": sum(int(s.get("bars", 0)) for s in project.get("sections") or []),
                 "notes": bars_notes, "count": len(bars_notes),
                 "file": str(path), "exists": path.exists()}
@@ -126,7 +129,6 @@ def edit(project_path, tid, op="get", notes=None, sel=None, **kw):
                 n["beat"] = float(n["beat"]) + float(kw.get("beatDelta", 0))
                 n["pitch"] = int(np.clip(int(n["pitch"]) + int(kw.get("pitchDelta", 0)), 0, 127))
                 # beat 越界时把它折回相邻小节
-                meter = 4.0
                 while n["beat"] > meter:
                     n["beat"] -= meter
                     n["bar"] += 1
@@ -153,11 +155,11 @@ def edit(project_path, tid, op="get", notes=None, sel=None, **kw):
             elif op == "quantize":
                 grid = float(kw.get("grid", 0.5))          # 以拍为单位，0.5 = 八分音符
                 strength = float(kw.get("strength", 1.0))
-                pos = (float(n["bar"]) - 1) * 4.0 + float(n["beat"]) - 1.0
+                pos = (float(n["bar"]) - 1) * meter + float(n["beat"]) - 1.0
                 snapped = round(pos / grid) * grid
                 pos = pos + (snapped - pos) * strength
-                n["bar"] = int(pos // 4.0) + 1
-                n["beat"] = round(pos % 4.0 + 1.0, 6)
+                n["bar"] = int(pos // meter) + 1
+                n["beat"] = round(pos % meter + 1.0, 6)
                 if kw.get("durations"):
                     n["dur"] = max(0.05, round(float(n["dur"]) / grid) * grid)
                 changed += 1

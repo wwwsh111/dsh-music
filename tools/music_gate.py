@@ -53,6 +53,15 @@ TH = {
 
 OK, WARN, FAIL, NA = "PASS", "WARN", "FAIL", "—"
 
+# 编曲/作词出厂标准：和引擎同一份（engine/music_engine/standards.py）。
+# 导入失败不拦闸门——只把「标准」那几行标 NA，其它检查照跑。
+_PLUGIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_PLUGIN / "engine"))
+try:
+    from music_engine import standards as STD
+except Exception:
+    STD = None
+
 
 class Row:
     __slots__ = ("stage", "item", "value", "limit", "verdict", "hint")
@@ -105,6 +114,49 @@ def num(x, nd=1, unit=""):
 
 
 # ---------------- 唯一小节占比：从 MIDI 直接算，不靠报告字段 ----------------
+def midi_notes_sec(mid_path: Path, bpm: float) -> list | None:
+    """MIDI → [(pitch, start_sec, dur_sec, vel)]，给 standards 量段落实况用。"""
+    try:
+        import mido
+    except ImportError:
+        return None
+    if not mid_path.exists():
+        return None
+    try:
+        mid = mido.MidiFile(str(mid_path))
+    except Exception:
+        return None
+    spb = 60.0 / float(bpm or 120.0)
+    tpb = mid.ticks_per_beat or 480
+    out, open_notes = [], {}
+    for track in mid.tracks:
+        tick = 0
+        for msg in track:
+            tick += msg.time
+            sec = tick / tpb * spb
+            if msg.type == "note_on" and msg.velocity > 0:
+                open_notes.setdefault(msg.note, []).append((sec, msg.velocity))
+            elif msg.type in ("note_off", "note_on"):
+                stack = open_notes.get(msg.note)
+                if stack:
+                    start, vel = stack.pop(0)
+                    out.append((msg.note, round(start, 4), round(max(0.05, sec - start), 4), vel))
+    return out or None
+
+
+def standard_tracks(pj: dict, proj: Path) -> dict:
+    """按工程轨道表组出 standards.check_arrangement 要的 {tid: notes}。"""
+    tracks, bpm = {}, pj.get("tempo") or 120
+    for t in pj.get("tracks") or []:
+        mp = proj / str(t.get("midi") or "")
+        if not t.get("midi") or not mp.exists():
+            continue
+        notes = midi_notes_sec(mp, bpm)
+        if notes:
+            tracks[str(t.get("id"))] = notes
+    return tracks
+
+
 def bar_stats(mid_path: Path) -> tuple[float, float] | None:
     """返回 (唯一小节占比, 每小节音符数中位数)。
 
@@ -257,6 +309,88 @@ def is_vocal_track(t: dict) -> bool:
     return not t.get("midi") and ("vocal" in str(t.get("name") or "").lower() or "人声" in str(t.get("name") or ""))
 
 
+# ---------------- S6 成片质检（report/qc.json，由 music_qc / music_master 产生） ----------------
+QC_LEVEL = {"pass": OK, "warn": WARN, "fail": FAIL, "info": OK}
+_QC_RANK = {OK: 0, NA: 1, WARN: 2, FAIL: 3}
+
+
+def qc_rows(proj: Path) -> list[Row]:
+    """把 <proj>/report/qc.json 翻译成 S6 行。
+
+    * 报告缺失/损坏：只给一行 NA + hint，不崩，也不改变退出码（没数据不等于通过）；
+    * verdict == fail → 「质检结论」FAIL（退出码随之为 1）/ warn → WARN / pass → PASS；
+    * 其余行逐项映射 report/qc.json 的 checks，门限文字直接取自 qc 报告，保证两边口径一致。
+    """
+    hint_na = "运行 music_qc 或 music_master 自动体检"
+    qc_path = proj / "report" / "qc.json"
+    if not qc_path.is_file():
+        return [Row("S6", "成片质检", "缺 report/qc.json", "必须存在", NA, hint_na)]
+    q = read_json(qc_path)
+    if not isinstance(q, dict):
+        return [Row("S6", "成片质检", "report/qc.json 格式不对", "必须存在", NA, hint_na)]
+
+    out: list[Row] = []
+    verdict = str(q.get("verdict") or "").lower()
+    score = q.get("score")
+    summary = str(q.get("summary") or "").strip()
+    role_label = str(q.get("roleLabel") or q.get("role") or "成片")
+    v_map = {"pass": OK, "warn": WARN, "fail": FAIL}
+    try:
+        score_txt = f"{int(round(float(score)))} 分"
+    except (TypeError, ValueError):
+        score_txt = "— 分"
+    issues = q.get("issues") if isinstance(q.get("issues"), list) else []
+    issue_hint = summary or "；".join(
+        f"{i.get('label', i.get('id', ''))}：{i.get('hint', '')}" for i in issues[:3] if isinstance(i, dict))
+    out.append(Row("S6", "成片质检", f"report/qc.json（{role_label}）", "必须存在", OK,
+                   "music_qc 生成的成片体检报告"))
+    out.append(Row("S6", "质检结论", f"{verdict or '未知'} · {score_txt}", "verdict = pass",
+                   v_map.get(verdict, NA), issue_hint[:200]))
+
+    by_id: dict[str, dict] = {}
+    checks = q.get("checks") if isinstance(q.get("checks"), list) else []
+    for c in checks:
+        if isinstance(c, dict) and c.get("id"):
+            by_id[str(c["id"])] = c
+
+    def one(item: str, cid: str, limit_default: str) -> None:
+        c = by_id.get(cid)
+        if not c:
+            out.append(Row("S6", item, "—", limit_default, NA, "qc.json 里没有这项检查，重跑 music_qc"))
+            return
+        lvl = str(c.get("level") or "").lower()
+        out.append(Row("S6", item, str(c.get("value") or "—"), str(c.get("target") or limit_default),
+                       QC_LEVEL.get(lvl, NA), str(c.get("hint") or "")))
+
+    def combined(item: str, cids: list[str], limit_default: str) -> None:
+        cs = [by_id[c] for c in cids if c in by_id]
+        if not cs:
+            out.append(Row("S6", item, "—", limit_default, NA, "qc.json 里没有这些检查，重跑 music_qc"))
+            return
+        vals = " · ".join(f"{c.get('label', c.get('id'))} {c.get('value', '—')}" for c in cs)
+        worst = OK
+        for c in cs:
+            v = QC_LEVEL.get(str(c.get("level") or "").lower(), NA)
+            if _QC_RANK.get(v, 1) > _QC_RANK.get(worst, 0):
+                worst = v
+        hints = [str(c.get("hint") or "") for c in cs
+                 if str(c.get("level") or "").lower() in ("warn", "fail") and c.get("hint")]
+        if not hints:
+            hints = [str(cs[0].get("target") or "")]
+        out.append(Row("S6", item, vals, limit_default, worst, "；".join(hints)[:200]))
+
+    one("质检响度", "loudness", "±0.8 LU 内")
+    one("质检真峰值", "truePeak", "≤ target dBTP")
+    combined("质检削波/峰值", ["clipping", "peakDb"], "削波 0 样本 / peak ≤ -0.1 dBFS")
+    combined("质检立体声/动态", ["stereo", "crest", "loudnessRange"],
+             "-0.2 ≤ corr ≤ 0.98 / crest 6.5–18 dB / LRA 1–18 LU")
+    combined("质检底噪/频段/平衡", ["dcOffset", "silence", "lrBalance", "spectralCentroid",
+                                  "bandLow", "bandHigh", "bandMid"],
+             "dc ≤ 0.005 / 静音 ≤ 5% / |L-R| ≤ 1.5 dB / 质心 200–5500 Hz / 低频 ≥ -35 dB / 空气感 ≥ -20 dB / 中频 ≤ -1.5 dB")
+    combined("质检数值/时长", ["finite", "duration"], "0 个 NaN/Inf / 时长 > 0 s")
+    return out
+
+
 def check(proj: Path, stages: set[str] | None) -> tuple[list[Row], dict]:
     rows: list[Row] = []
     info = {"project": proj.name, "path": str(proj)}
@@ -318,6 +452,16 @@ def check(proj: Path, stages: set[str] | None) -> tuple[list[Row], dict]:
                         OK if distinct >= 3 else (WARN if distinct == 2 else FAIL),
                         "整首一套和弦 = 没写旋转/终止式，回 S4 重新 compose" if distinct < 2 else
                         "2 套对 lo-fi / hiphop / trap 是正常写法；其他曲风回 S4 重新 compose（旋转/终止式）"))
+        audit = pj.get("arrangementAudit")
+        if isinstance(audit, dict):
+            issues = audit.get("issues") or []
+            rows.append(Row("S2", "编曲分层", f"{len(issues)} 处",
+                            "0 处（主奏 ≤2、每段层数与能量匹配）",
+                            OK if not issues else WARN,
+                            "" if not issues else "；".join(str(x) for x in issues[:2])))
+        else:
+            rows.append(Row("S2", "编曲分层", "无审计", "重新 compose 后生成",
+                            NA, "老工程没有 arrangementAudit：回 S4 重新 compose"))
 
     # ---------------- S3 歌词 ----------------
     n_lines = None
@@ -327,6 +471,55 @@ def check(proj: Path, stages: set[str] | None) -> tuple[list[Row], dict]:
                         OK if n_lines else FAIL, "music_lyrics {op:\"set\"} 后 warnings 要清空"))
         rows.append(Row("S3", "乐句数", num(n_lines, 0), "≥ 4", OK if (n_lines or 0) >= 4 else FAIL,
                         "句子太少，副歌撑不起来"))
+        lyr = read_json(proj / "lyrics" / "lyrics.json") or {}
+        # 押韵只留「主韵覆盖」一处判定（standards.check_lyrics），不再另报 rhymeSummary，
+        # 两套口径（句内一致 vs 覆盖比例）并存会互相打架。
+        wording = lyr.get("wording") or {}
+        tips = wording.get("tips") or []
+        rows.append(Row("S3", "措词提示", f"{len(tips)} 条",
+                        "0 条（人设/重复/具象/生僻字）",
+                        OK if not tips else WARN,
+                        "" if not tips else "；".join(str(t) for t in tips[:2])))
+        # 作词出厂标准（standards.LYRIC）：句长中位 / 主韵覆盖 / 衬词 / 钩子
+        text = lyr.get("text") or ""
+        ly = STD.check_lyrics(None, text) if (STD and text) else None
+        if ly is None:
+            rows.append(Row("S3", "作词标准", "无歌词正文" if not text else "标准模块不可用",
+                            "句长 6–8 / 主韵 ≥0.34 / 衬词 ≤10", NA,
+                            "music_lyrics {op:\"set\"} 后回读 lyrics.json 的 text"))
+        else:
+            med = ly.get("medianChars")
+            rows.append(Row("S3", "句长中位", num(med, 0, " 字"), "6–8 字",
+                            grade(float(med), 7.0, warn=2.0, band=True) if med else NA,
+                            "语料 1203 句中位 7 字；偏短会碎，偏长唱不下"))
+            rh = ly.get("rhyme") or {}
+            cov = rh.get("cover")
+            rows.append(Row("S3", "主韵覆盖", f"{num(cov, 2)}（{rh.get('top', '—')}）",
+                            "≥ 0.34 全曲 / ≥ 0.50 副歌",
+                            grade(cov, STD.RHYME_COVER_ALL, warn=0.24,
+                                  higher_is_better=True) if cov is not None else NA,
+                            "语料均值 0.478；低于 0.34 基本等于没押"))
+            lt = len([1 for _r, ls in STD.split_sections(text) for _l in ls]) or 1
+            filler_n = sum(1 for _r, ls in STD.split_sections(text) for ln in ls
+                           for ch in ln if ch in STD.FILLER_CHARS)
+            chars_n = sum(STD.char_len(ln) for _r, ls in STD.split_sections(text) for ln in ls)
+            per100 = round(filler_n * 100.0 / chars_n, 2) if chars_n else None
+            rows.append(Row("S3", "衬词密度", f"{num(per100, 2)}/百字", "≤ 10",
+                            grade(per100, STD.FILLER_PER_100_MAX, higher_is_better=False,
+                                  warn=14.0) if per100 is not None else NA,
+                            f"{filler_n} 个衬词 / {chars_n} 字 / {lt} 句；语料 3.85"))
+            choruses = [ls for r, ls in STD.split_sections(text) if r == "chorus"]
+            if len(choruses) >= 2 and choruses[0]:
+                hook = choruses[0][0]
+                hits = sum(1 for ls in choruses if hook in ls)
+                rows.append(Row("S3", "钩子复现", f"{hits}/{len(choruses)} 次副歌",
+                                "≥ 2", OK if hits >= 2 else WARN,
+                                "副歌首句是钩子，重复的副歌应当整句复现"))
+            bad = [f"{i['item']} {i['value']}" for i in ly.get("issues") or []]
+            rows.append(Row("S3", "作词标准偏差", f"{len(bad)} 条",
+                            "0 条（句数/句长/韵脚/衬词/钩子）",
+                            OK if not bad else WARN,
+                            "" if not bad else "；".join(bad[:3])))
 
     # ---------------- S4 编曲 ----------------
     render = read_json(proj / "report" / "render-v1.json")
@@ -381,6 +574,48 @@ def check(proj: Path, stages: set[str] | None) -> tuple[list[Row], dict]:
             rows.append(Row("S4", "唯一小节占比", f"{num(ratios[lo_t][0], 2)}–{num(ratios[hi_t][0], 2)}", "参考值", NA,
                             f"最低 {lo_t} / 最高 {hi_t}：≈1.0 每小节都在变（可能缺动机重复），"
                             "≈0.1 整段照抄（lo-fi 正常）。只判「像不像 loop」，不是质量分"))
+
+        # 编曲出厂标准（standards.ARRANGE）：层数 / 抬音区 / 密度比 / 前奏
+        st_tracks = standard_tracks(pj, proj) if STD else {}
+        ar = STD.check_arrangement(pj, st_tracks) if (STD and st_tracks) else None
+        if ar is None:
+            rows.append(Row("S4", "编曲标准", "无 MIDI 或标准模块不可用",
+                            "副歌 ≥4 层 / 抬 4–7 半音 / 密度比 0.85–1.25", NA,
+                            "先 music_compose，再回读 midi/"))
+        else:
+            mets = ar["metrics"]
+            cho = [m for m in mets if m["role"] == "chorus"]
+            vers = [m for m in mets if m["role"] == "verse"]
+            if cho:
+                lo = min(m["layersN"] for m in cho)
+                rows.append(Row("S4", "副歌层数", f"最少 {lo} 层", "≥ 4 层",
+                                OK if lo >= 4 else (WARN if lo == 3 else FAIL),
+                                "层少就是副歌没起来：补 keys/pad/节奏吉他"))
+            cp = [m["vocalPitch"] for m in cho if m["vocalPitch"]]
+            vp = [m["vocalPitch"] for m in vers if m["vocalPitch"]]
+            if cp and vp:
+                lift = sum(cp) / len(cp) - sum(vp) / len(vp)
+                rows.append(Row("S4", "副歌抬音区", f"{lift:+.1f} 半音", "4–7 半音",
+                                OK if 4.0 <= lift <= 7.0 else WARN,
+                                "语料实测平均高 6.0 半音；不靠加音符"))
+            cd = [m["vocalDensity"] for m in cho if m["vocalDensity"]]
+            vd = [m["vocalDensity"] for m in vers if m["vocalDensity"]]
+            if cd and vd and sum(vd):
+                ratio = (sum(cd) / len(cd)) / (sum(vd) / len(vd))
+                rows.append(Row("S4", "副歌密度比", round(ratio, 2), "0.85–1.25",
+                                OK if STD.DENSITY_RATIO_MIN <= ratio <= STD.DENSITY_RATIO_MAX else WARN,
+                                "语料只高 3%；>1.25 是拿密集冒充高潮"))
+            intro = [m for m in mets if m["role"] == "intro"]
+            if intro:
+                n = max(m["layersN"] for m in intro)
+                rows.append(Row("S4", "前奏层数", f"最多 {n} 层", "≤ 3 层",
+                                OK if n <= 3 else WARN,
+                                "前奏铺满 = 一上来就高潮，后面没地方推"))
+            summ = ar.get("summary") or {}
+            bad = [f"{i['item']} {i['value']}" for i in ar.get("issues") or []]
+            rows.append(Row("S4", "编曲标准偏差", f"{len(bad)} 条（fail {summ.get('fail', 0)}）",
+                            "0 条", OK if not bad else (WARN if not summ.get("fail") else FAIL),
+                            "" if not bad else "；".join(bad[:3])))
 
     # ---------------- S5 人声 ----------------
     mix = read_json(proj / "report" / "mix-v1.json")
@@ -514,6 +749,8 @@ def check(proj: Path, stages: set[str] | None) -> tuple[list[Row], dict]:
             lufs_in = mix.get("lufs")
             rows.append(Row("S6", "混音响度", num(lufs_in, 1, " LUFS"), "参考性", NA,
                             "粗混不用追响度，S7 才收口"))
+        # 成片质检报告（report/qc.json）：缺报告只给 NA 行，不崩；verdict=fail 会让 S6 FAIL
+        rows.extend(qc_rows(proj))
 
     # ---------------- S7 母带 ----------------
     master = read_json(proj / "report" / "master-v1.json")

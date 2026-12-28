@@ -6,8 +6,12 @@
   * 能用/不能用分开讲清楚，不能用的给出确切原因，而不是含糊地"不支持"。
 
 本引擎（肥鱼声音服务）实际能加载的只有 feiyu-rvc-release-v1 包；
-Vocaloid 的 .vdb/.ddb、Synthesizer V 的 .svpk 属于厂商私有格式，必须由对应引擎
-解包并做授权校验——这不是本文件能绕过的，所以它们会被标成 loadable=False。
+Vocaloid 的 .vdb/.ddb、Synthesizer V 的 .svpk / voice.nofs 属于厂商私有格式，必须由
+对应引擎解包并做授权校验——这不是本文件能绕过的，所以它们会被标成 loadable=False。
+
+Synthesizer V Studio 2 的声库是「databases/<名字>/voice.nofs」这种目录，不是 .svpk；
+它同样加密且需要 SynthV 账号授权。能认出来、能报出装了几套，但渲染必须进 SynthV。
+桥接路线：music_tunefile export svp → SynthV 选声库导出干声 → music_vocals mode=import。
 """
 
 import hashlib
@@ -34,6 +38,8 @@ FEIYU_TTS_SCHEMA = "feiyu-voice-local-release-v1"
 
 # 目录里的说明/脚本不算声库，扫的时候直接跳过，免得报告里全是噪音
 SKIP_EXTS = {".md", ".txt", ".py", ".json", ".ini", ".log", ".gitkeep"}
+# SynthV 的 databases 目录里 meta/tmp 是它自己的缓存，不算声库
+SYNTHV_SKIP_DIRS = {"meta", "tmp"}
 
 
 def _sha256(path, chunk=8 * 1024 * 1024):
@@ -106,7 +112,35 @@ def _probe_zip(path):
     return info
 
 
+def synthv_database_dirs():
+    """SynthV 装声库的两个固定位置；装了几套就能在这里看到几套。"""
+    import os
+    dirs = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        dirs.append(Path(appdata) / "Dreamtonics" / "Synthesizer V Studio 2" / "databases")
+    dirs.append(Path.home() / "Documents" / "Dreamtonics" / "Synthesizer V Studio" / "databases")
+    return [d for d in dirs if d.is_dir()]
+
+
+def _nofs_files(path):
+    return sorted(p for p in path.glob("*.nofs") if p.is_file())
+
+
 def _classify_dir(path):
+    nofs = _nofs_files(path)
+    if nofs:
+        total = sum(p.stat().st_size for p in nofs)
+        entry = {"path": str(path), "name": path.name, "kind": "synthv-voicebank",
+                 "format": "synthv-nofs", "sizeMB": round(total / (1024 * 1024), 2),
+                 "loadable": False,
+                 "reason": "Synthesizer V 私有加密声库（voice.nofs）；需 SynthV Studio 2 授权激活，本引擎不读",
+                 "hint": ("要在歌里用这个音色：music_tunefile export（fmt=svp）→ 在 SynthV 打开并选它，"
+                          "导出干声 → music_vocals mode=import 接回工程"),
+                 "banks": [p.name for p in nofs],
+                 "assets": [n for n in ("profile.png", "background.png", "license.txt")
+                            if (path / n).is_file()]}
+        return entry
     manifest = _read_json(path / "manifest.json")
     entry = {"path": str(path), "name": path.name, "kind": "directory"}
     if manifest:
@@ -246,7 +280,7 @@ def scan(paths=None, do_hash=False, service_config=None):
     if not roots:
         default = Path(r"D:\DSH\voicebanks")
         default.mkdir(parents=True, exist_ok=True)
-        roots = [default]
+        roots = [default] + synthv_database_dirs()
 
     registered = {}
     if service_config is None:
@@ -262,6 +296,8 @@ def scan(paths=None, do_hash=False, service_config=None):
         for child in sorted(root.iterdir()):
             if child.name.startswith("."):
                 continue
+            if child.is_dir() and child.name.lower() in SYNTHV_SKIP_DIRS:
+                continue
             if child.is_file() and child.suffix.lower() in SKIP_EXTS:
                 continue
             entry = _classify_dir(child) if child.is_dir() else _classify_file(child)
@@ -275,6 +311,18 @@ def scan(paths=None, do_hash=False, service_config=None):
                 except OSError:
                     pass
             found.append(entry)
+
+    # 同一套声库可能在 v1 与 v2 两处 databases 里各有一份；只报一次，另一份记进 alsoAt。
+    deduped, seen_names = [], {}
+    for item in found:
+        key = (item.get("name") or "").strip().lower()
+        if key and key in seen_names:
+            seen_names[key].setdefault("alsoAt", []).append(str(item.get("path") or ""))
+            continue
+        if key:
+            seen_names[key] = item
+        deduped.append(item)
+    found = deduped
 
     by_format = {}
     for item in found:
@@ -290,5 +338,6 @@ def scan(paths=None, do_hash=False, service_config=None):
                     "usableNames": usable, "byKind": by_format},
         "engineLoads": [FEIYU_RVC_SCHEMA, FEIYU_TTS_SCHEMA],
         "note": ("本引擎只加载 feiyu 包格式。Vocaloid / Synthesizer V 声库是厂商私有且需授权，"
-                 "识别得到但加载不了；要把那些音色用进编曲，走外部引擎导出干声的桥接。"),
+                 "识别得到但加载不了；要把那些音色用进编曲，走外部引擎导出干声的桥接。"
+                 "SynthV 2 的 databases 目录已自动纳入扫描，装了几套会列成 synthv-voicebank。"),
     }

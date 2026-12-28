@@ -19,13 +19,37 @@
 import math
 import re
 
+from .project import beats_per_bar
+from .roles import canon_role
 from .util import clamp, midi_to_note, note_to_midi, parse_chord, scale_pcs
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
 def syllables(line):
-    return CJK.findall(line or "")
+    """歌词 -> 音节序列。`_` 表示前一个字延长一个音，因此同一个字会再计一次。"""
+    out = []
+    for ch in line or "":
+        if ch == "_":
+            if out:
+                out.append(out[-1])
+            continue
+        if CJK.match(ch):
+            out.append(ch)
+    return out
+
+
+def sustain_marks(line):
+    """与 syllables() 对齐：True = 这个位置是前一个字的延音（应唱同音高）。"""
+    marks = []
+    for ch in line or "":
+        if ch == "_":
+            if marks:
+                marks.append(True)
+            continue
+        if CJK.match(ch):
+            marks.append(False)
+    return marks
 
 
 def _scale_pitches(key, lo, hi):
@@ -54,27 +78,90 @@ CONTOUR_SETS = {
 }
 
 
-# ---------------------------------------------------------------- 节奏词库（每首歌一套）
+# ---------------------------------------------------------------- 语料实测统计
+# 出处：pshare.cc 70 个 Pocket Singer 工程、29 561 个相邻音符对（tmp/pshare/FINDINGS.md）。
+# 级进 71%、同音 32%、跳进≥纯五 7.9%；下行普遍多于上行（-2 比 +2 多 12%）。
+# 注意：steps 是「音级」（scale degree），不是半音。语料的半音程按度数归并后是：
+# 同音 31.9%、±1 级 39.1%（其中大二度略多于小二度）、±2 级 14.6%（三度）、
+# ±3 级 6.6%、±4 级 5.2%（五度）、±5 级 1.6%、±7 级 0.9%（八度）。
+# 下行普遍略多于上行（语料 -2 半音比 +2 多 12%）。
+INTERVAL_TABLE = [
+    (0, 0.3189), (-1, 0.2050), (1, 0.1857), (-2, 0.0780), (2, 0.0680),
+    (-3, 0.0340), (3, 0.0320), (-4, 0.0270), (4, 0.0250), (-5, 0.0085),
+    (5, 0.0075), (-7, 0.0050), (7, 0.0042), (-6, 0.0006), (6, 0.0004),
+]
+
+# 起音间隔分布：八分 40%、十六分 27%、四分 15%、附点八分 10%、附点四分 5%、二分 3%
+CELL_GAPS = [(0.5, 0.44), (0.25, 0.30), (1.0, 0.13), (0.75, 0.09), (1.5, 0.03), (2.0, 0.01)]
+
+# 语料最常见的四音形状（辅助音来回摆）：同音、[0,-2,0,-2]、[0,2,0,2]、[0,0,-2,-2]…
+NEIGHBOR_CELLS = [(0, -2, 0, -2), (0, 2, 0, 2), (0, 0, -2, -2), (0, 0, 2, 2), (0, -2, 0, 0)]
+
+
+def _pick_weighted(rng, pairs):
+    total = sum(w for _, w in pairs)
+    r = rng.random() * total
+    for item, w in pairs:
+        r -= w
+        if r <= 0:
+            return item
+    return pairs[-1][0]
+
+
+def _interval(rng, want):
+    """按语料音程分布抽一个半音程。
+
+    方向约束是软的：want>0 时上行权重 ×1、下行 ×0.12、同音 ×0.5，
+    want<0 反过来。不硬过滤——硬过滤会让「想上行」的段落里上行音程
+    被过度使用，反而丢掉语料的下行偏置（下行比上行多约 12%）。
+    """
+    pairs = []
+    for iv, w in INTERVAL_TABLE:
+        if iv < 0:
+            fac = 1.55 if want != 1 else 0.26
+        elif iv > 0:
+            fac = 0.72 if want != -1 else 0.26
+        else:
+            fac = 0.55 if want else 1.0
+        if want is None and iv < 0:
+            fac = 1.55
+        elif want is None and iv > 0:
+            fac = 0.72
+        pairs.append((iv, w * fac))
+    return _pick_weighted(rng, pairs)
+
+
+def _gap_pairs(density):
+    """按密度缩放间隔分布：密段多十六分，疏段多长音。"""
+    if density >= 0.7:
+        k = 1.15
+    elif density >= 0.45:
+        k = 1.0
+    else:
+        k = 0.55
+    pairs = []
+    for gap, w in CELL_GAPS:
+        if gap <= 0.5:
+            pairs.append((gap, w * k))
+        else:
+            pairs.append((gap, w * (2.0 - k)))
+    return pairs
+
 
 def _gen_cell(rng, density):
-    """生成一个 4/4 小节的起音位置（拍），密度越高越容易出现 16 分与切分。"""
-    if density >= 0.7:
-        pool, min_gap, mu = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5], 0.25, 5.2
-    elif density >= 0.45:
-        pool, min_gap, mu = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5], 0.5, 4.0
-    else:
-        pool, min_gap, mu = [0.5, 1.0, 1.5, 2.0, 3.0], 0.5, 2.8
-    want = int(clamp(round(rng.gauss(mu, 0.9)), 2, 8))
+    """生成一个 4/4 小节的起音位置（拍）：按语料的「间隔分布」走，不是从位置池里均匀抽。"""
+    pairs = _gap_pairs(density)
     onsets = [0.0]
-    for _ in range(60):
-        if len(onsets) >= want:
+    pos = 0.0
+    guard = 0
+    while guard < 32:
+        guard += 1
+        gap = _pick_weighted(rng, pairs)
+        pos = round(pos + gap, 3)
+        if pos >= 4.0 - 1e-9:
             break
-        cand = rng.choice(pool)
-        if cand in onsets:
-            continue
-        if min(abs(cand - o) for o in onsets) < min_gap - 1e-9:
-            continue
-        onsets.append(cand)
+        if pos not in onsets and min(abs(pos - o) for o in onsets) >= 0.24:
+            onsets.append(pos)
     onsets.sort()
     # 偶尔切分：把第 2 拍往后挪半拍（中文摇滚人声常见的「抢」）
     if len(onsets) > 2 and rng.random() < 0.35 and 2.0 in onsets:
@@ -109,12 +196,13 @@ def _tier(density):
     return "dense" if density >= 0.7 else ("sparse" if density <= 0.42 else "mid")
 
 
-def _rhythm(n, beats, rng, cells, density=0.55, final=False, stretch=1.0):
+def _rhythm(n, beats, rng, cells, density=0.55, final=False, stretch=1.0, bpb=4.0):
     """把 n 个字铺进 beats 拍：每小节从词库里抽一个**没用过**的 cell。
 
     stretch > 1 时把起音减到更少、留更长的音（扩展手法，用在最后一遍副歌）。
+    bpb 不是 4 时按小节截断 cell，3/4 里不会铺到第 4 拍去。
     """
-    bars = max(1, int(math.ceil(beats / 4.0)))
+    bars = max(1, int(math.ceil(beats / bpb)))
     tier = _tier(density)
     lib = cells[tier]
     onsets = []
@@ -127,7 +215,9 @@ def _rhythm(n, beats, rng, cells, density=0.55, final=False, stretch=1.0):
             cell = rng.choice(pool)
             used.append(cell)
         for x in cell:
-            v = b * 4.0 + x
+            if x >= bpb - 1e-9:
+                continue
+            v = b * bpb + x
             if v < beats - 1e-6:
                 onsets.append(round(v, 3))
     onsets = sorted(set(onsets))
@@ -141,17 +231,23 @@ def _rhythm(n, beats, rng, cells, density=0.55, final=False, stretch=1.0):
     guard = 0
     while len(onsets) > n and guard < 64:
         guard += 1
-        fine = [o for o in onsets if abs(o % 0.5) > 1e-6]
-        if fine:
-            onsets.remove(rng.choice(fine))
-        elif len(onsets) > 1:
-            onsets.pop(-2)
-        else:
-            break
+        # 削音符时不要专挑十六分删（那会把语料 27% 的十六分砍到 12%）：
+        # 离拍点 1.6 倍权重，正拍也留机会。
+        inner = onsets[1:] or onsets
+        pairs = [(o, 1.6 if abs(o % 0.5) > 1e-6 else 1.0) for o in inner]
+        total = sum(w for _, w in pairs)
+        r = rng.random() * total
+        pick = pairs[-1][0]
+        for o, w in pairs:
+            r -= w
+            if r <= 0:
+                pick = o
+                break
+        onsets.remove(pick)
     while len(onsets) < n and guard < 192:
         guard += 1
         gaps = [(onsets[i + 1] - onsets[i], i) for i in range(len(onsets) - 1)]
-        gaps = [g for g in gaps if g[0] > 0.55]
+        gaps = [g for g in gaps if g[0] > 0.3]   # 0.5 也要能劈成两个十六分
         if not gaps:
             doubled = sorted({round(o * 2, 3) for o in onsets})
             doubled = [o for o in doubled if o < beats]
@@ -182,19 +278,36 @@ def _rhythm(n, beats, rng, cells, density=0.55, final=False, stretch=1.0):
 # ---------------------------------------------------------------- 主题
 
 def make_theme(rng, n, contour=None, span=6, leap=0.16):
-    """主题：n 个音级偏移（相对起点），按轮廓走，级进为主偶尔跳进。"""
+    """主题：n 个音级偏移（相对起点），按轮廓走，音程按语料分布抽。
+
+    语料实测（29 561 个相邻音）：同音 32%、级进 71%、跳进≥纯五 7.9%，
+    且下行比上行略多。因此音程不再是「clamp 到 ±3 + 16% 概率跳 ±3/4」，
+    而是直接从 INTERVAL_TABLE 抽——方向由轮廓想要的方向约束。
+    leap 参数保留兼容旧调用（现在只用来放宽方向约束）。
+    """
     name = contour or rng.choice(list(CONTOURS))
     f = CONTOURS[name]
     steps = [0]
-    for i in range(1, n):
+    # 辅助音细胞：语料里最常见的四音形状就是来回摆，直接起手用它
+    cell = rng.choice(NEIGHBOR_CELLS) if n >= 4 and rng.random() < 0.35 else None
+    if cell:
+        for d in cell[1:]:
+            if len(steps) >= n:
+                break
+            steps.append(steps[-1] + d)
+    for i in range(len(steps), n):
         target = f(i / max(1, n - 1)) * span
-        d = int(round(target - steps[-1]))
-        if d == 0:
-            d = rng.choice([-1, 1])
-        d = int(clamp(d, -3, 3))
-        if rng.random() < leap:
-            d = int(math.copysign(rng.choice([3, 4]), d if d else 1))
-        steps.append(steps[-1] + d)
+        gap = target - steps[-1]
+        if gap > 0.5:
+            want = 1
+        elif gap < -0.5:
+            want = -1
+        else:
+            want = None
+        iv = _interval(rng, want)
+        if abs(steps[-1] + iv) > span + 3:      # 别飘出轮廓
+            iv = -iv if iv else int(clamp(round(gap), -2, 2) or 1)
+        steps.append(steps[-1] + iv)
     return {"steps": steps, "contour": name}
 
 
@@ -227,6 +340,12 @@ def develop(theme, op, rng, k=0):
                 out.append(x + rng.choice([-1, 1]))
             else:
                 out.append(x)
+    elif op == "stretch":
+        # 扩张：音级值原样保留，隔一个取一个（时值随之拉长），尾巴一定留住。
+        # 只「抽稀」，不做移调/倒影，否则副歌的高点会被换掉。
+        out = [s[i] for i in range(0, len(s), 2)]
+        if out[-1] != s[-1]:
+            out.append(s[-1])
     elif op == "fragment":
         out = s[:max(2, len(s) // 2)]
     else:
@@ -257,10 +376,10 @@ def fit(steps, n, rng):
 
 # ---------------------------------------------------------------- 落谱
 
-def _chord_at(chord_events, beat):
+def _chord_at(chord_events, beat, bpb=4.0):
     cur = chord_events[0][2] if chord_events else "I"
     for bar, b, sym in chord_events:
-        if bar * 4 + b <= beat + 1e-6:
+        if bar * bpb + b <= beat + 1e-6:
             cur = sym
         else:
             break
@@ -296,14 +415,16 @@ def realize(steps, scale, base_pitch, chord_events, key, rhythm, rng,
     pitches, prev = [], None
     for i, (onset, dur) in enumerate(rhythm):
         idx = int(clamp(bi + steps[i], 0, len(scale) - 1))
-        if prev is not None and abs(idx - prev) > 2 and rng.random() < 0.6:
-            idx = prev + int(math.copysign(2, idx - prev))
+        # 语料里四度 5.9%、五度 4.2%、八度 0.8% 都是正常跳进，所以只压 >4 级的大跳
+        if prev is not None and abs(idx - prev) > 5 and rng.random() < 0.5:
+            idx = prev + int(math.copysign(5, idx - prev))
         idx = int(clamp(idx, 0, len(scale) - 1))
         if snap and (abs(onset % 1.0) < 1e-6 or dur >= 0.9):
             idx = _snap_index(idx, chord_events, onset + 0.01, key, scale)
         p = scale[idx]
-        if prev is not None and p == scale[prev] and dur < 0.55 and rng.random() < 0.7:
-            idx = int(clamp(idx + rng.choice([-1, 1]), 0, len(scale) - 1))
+        # 同音反复：语料 31.9% 是原地保持，所以只在短音符上偶尔用邻音化开（偏全音，避免半音密）
+        if prev is not None and p == scale[prev] and dur < 0.55 and rng.random() < 0.72:
+            idx = int(clamp(idx + rng.choice([-2, 2, -2, 2, -1, 1]), 0, len(scale) - 1))
             p = scale[idx]
         pitches.append(p)
         prev = idx
@@ -332,24 +453,9 @@ def cadence_target(sym, key, lo, hi):
 
 # ---------------------------------------------------------------- 段落对齐
 
-ALIASES = {
-    "verse": ("verse", "主歌", "a"),
-    "prechorus": ("prechorus", "pre", "预副歌", "导歌"),
-    "chorus": ("chorus", "副歌", "b", "hook", "高潮"),
-    "bridge": ("bridge", "桥", "桥段", "c"),
-    "outro": ("outro", "尾", "结尾"),
-    "intro": ("intro", "前奏"),
-    "solo": ("solo", "间奏"),
-}
-
-
 def _canon_role(name):
-    """把「chorus3」「副歌」「B 段」都归到同一个角色名。"""
-    s = str(name or "").lower().strip()
-    for canon, alist in ALIASES.items():
-        if s.startswith(canon) or any(a in s for a in alist):
-            return canon
-    return "verse"
+    """把「chorus3」「副歌」「B 段」都归到同一个角色名（实现见 roles.py）。"""
+    return canon_role(name)
 
 
 def _sections_for_lyrics(lyrics, project_sections):
@@ -401,11 +507,122 @@ ROLE_OPS = {
     "solo": [["literal"]],
 }
 
-REGISTER = {"chorus": 3.0, "prechorus": 1.0, "verse": -3.0,
+# 音区：语料实测「高音段落 − 低音段落 = 6 半音」，chorus +3 / verse −3 正好 6，保留。
+REGISTER = {"chorus": 2.5, "prechorus": 1.0, "verse": -3.0,
             "bridge": -4.0, "solo": 0.0, "outro": -1.0}
 
-DENSITY = {"chorus": 0.78, "prechorus": 0.66, "verse": 0.46,
-           "bridge": 0.42, "outro": 0.34, "solo": 0.5}
+# 密度：语料实测高/低段落音符密度比 1.03——副歌靠抬音区，不靠塞更多音。
+# 原来 0.78 vs 0.46（差 1.7 倍）与实测矛盾，这里收到 0.70 vs 0.50。
+DENSITY = {"chorus": 0.70, "prechorus": 0.62, "verse": 0.50,
+           "bridge": 0.44, "outro": 0.34, "solo": 0.5}
+
+
+def _rows_mean(rows):
+    ps = [p for row in rows for p in row["pitches"]]
+    return sum(ps) / len(ps) if ps else None
+
+
+def _rows_shift(rows, steps, scale):
+    if not steps:
+        return
+    top = len(scale) - 1
+    for row in rows:
+        row["pitches"] = [
+            scale[int(clamp(_scale_index(p, scale) + steps, 0, top))]
+            for p in row["pitches"]]
+
+
+def _place_registers(pending, scale, lo, hi, target=6.0):
+    """整首歌的段落音区落位：副歌均值 = 主歌均值 + target（语料 6.0 半音）。
+
+    逐段当场 shift 会在 hi 处被 clamp 掉——副歌顶不上去、听感回到「差不多高」。
+    所以先算出真实均值，副歌不够高就整体平移；平移被音域顶住时反向压低主歌，
+    给副歌腾位置。只动音高，节奏与歌词不动。
+    """
+    verse = next((e for e in pending if e[1] == "verse" and _rows_mean(e[2])), None)
+    chorus = [e for e in pending if e[1] == "chorus" and _rows_mean(e[2])]
+    if not verse or not chorus:
+        return
+    if len(scale) < 2:
+        return
+    step = (scale[-1] - scale[0]) / max(1, len(scale) - 1)
+    v_mean = _rows_mean(verse[2])
+    for entry in chorus:
+        for _ in range(4):
+            gap = (v_mean + target) - _rows_mean(entry[2])
+            if abs(gap) <= 1.0:
+                break
+            steps = int(clamp(round(gap / max(0.5, step)), -6, 6))
+            if steps == 0:
+                break
+            _rows_shift(entry[2], steps, scale)
+            got = _rows_mean(entry[2])
+            if abs((v_mean + target) - got) <= 1.0:
+                break
+            # 副歌被音域顶住了：把主歌往下让一格，直到副歌真的比它高 target
+            _rows_shift(verse[2], -1 if got < v_mean + target else 1, scale)
+            v_mean = _rows_mean(verse[2])
+
+
+def _scale_index(pitch, scale):
+    """音高在音阶表里的下标（取最接近的那个）。"""
+    return min(range(len(scale)), key=lambda i: abs(scale[i] - pitch))
+
+
+def _chord_candidates(center, chord_events, onset, key, scale, span=2):
+    """center±span 个音级以内、且属于当前和弦的音阶下标。"""
+    pcs = _chord_pcs(_chord_at(chord_events, onset), key)
+    out = []
+    for j in range(max(0, center - span), min(len(scale), center + span + 1)):
+        if not pcs or scale[j] % 12 in pcs:
+            out.append(j)
+    return out
+
+
+def _apply_hook(rows, role, state, key, scale, lo, hi):
+    """每次副歌（含第一遍）的第一句：首音接上一句、最高音勾住 chorus_top。
+
+    只改已经 realize 出来的音高，改完仍然落在当前和弦音上——所以听感是
+    「同一个旋律被顶了一下」，而不是换了一条旋律。
+    """
+    if role != "chorus" or not rows:
+        return
+    row = rows[0]
+    pitches = row["pitches"]
+    if not pitches:
+        return
+    events = row["local_events"]
+
+    # 1) 首音：接住「第一次副歌的首音」，不接上一段的第一音。
+    #    原来这里对齐 state["prev_first"]（上一段的首音，通常在主歌的低音区），
+    #    副歌一开口就被拽回主歌的高度，实测抬音区变成 −3 半音。
+    prev = state.get("chorus_first")
+    if prev is not None:
+        target = _scale_index(int(prev), scale)
+        cur = _scale_index(int(pitches[0]), scale)
+        if abs(target - cur) <= 2:  # 差太远说明是真换了音区，不要硬拉
+            cands = _chord_candidates(target, events, row["rhythm"][0][0], key, scale)
+            if cands:
+                best = min(cands, key=lambda j: (abs(j - target), abs(scale[j] - int(prev))))
+                pitches[0] = scale[best]
+
+    # 2) 最高音：抬到 min(hi, 第一次副歌的最高音)；本来就够高就不动。
+    top = state.get("chorus_top")
+    if top is not None:
+        target_pitch = int(min(hi, top))
+        if max(pitches) < target_pitch:
+            hi_i = max(range(len(pitches)), key=lambda i: pitches[i])
+            if hi_i == 0 and len(pitches) > 1:
+                # 别用首音去顶：首音刚对齐上一句，顶了关系就断。改抬次高音。
+                alt = max(range(1, len(pitches)), key=lambda i: pitches[i])
+                hi_i = alt if pitches[alt] >= pitches[0] else 1
+            onset = row["rhythm"][hi_i][0]
+            target_i = _scale_index(target_pitch, scale)
+            cands = _chord_candidates(target_i, events, onset, key, scale)
+            if cands:
+                new_i = min(cands, key=lambda j: (abs(scale[j] - target_pitch), -scale[j]))
+                pitches[hi_i] = scale[new_i]
+    row["hook"] = True
 
 
 def write_vocal(project, lyrics, arrangement, rng, base=None):
@@ -439,6 +656,37 @@ def write_vocal(project, lyrics, arrangement, rng, base=None):
     harm_notes, harm_meta = [], []
     seen_role = {}
     melody_plan = []
+    bpb = beats_per_bar(project)
+
+    state = {"prev_first": None, "chorus_top": None, "chorus_first": None}
+    pending = []          # [(sec, role, rows)]：先攒起来，落完音区再落音符
+
+    def _emit_section(sec, role, rows):
+        for row in rows:
+            base_beat = row["base_beat"]
+            chars = syllables(row["line"])
+            marks = sustain_marks(row["line"])
+            prev_sung = None
+            for i, ((pitch, onset, dur), ch) in enumerate(zip(
+                    zip(row["pitches"], [r[0] for r in row["rhythm"]],
+                        [r[1] for r in row["rhythm"]]), chars)):
+                if i < len(marks) and marks[i] and prev_sung is not None:
+                    pitch = prev_sung  # 延音：与前一个字同音高
+                t = (base_beat + onset) * spb
+                lead_notes.append((int(pitch), t, dur * spb * 0.95, 104))
+                lead_meta.append({"char": ch, "pitch": midi_to_note(int(pitch)),
+                                  "start": round(t, 3), "duration": round(dur * spb * 0.95, 3),
+                                  "beat": round(base_beat + onset, 3),
+                                  "section": sec["id"], "op": row["op"],
+                                  "line": row["li"], "contour": row["developed"].get("contour")})
+                prev_sung = int(pitch)
+            plan_row = {"section": sec["id"], "line": row["li"], "op": row["op"],
+                        "contour": row["developed"].get("contour"),
+                        "notes": len(row["rhythm"])}
+            if row.get("hook"):
+                plan_row["hook"] = True
+            melody_plan.append(plan_row)
+            state["prev_first"] = int(row["pitches"][0])
 
     for entry in plan:
         sec = next((s for s in project["sections"] if s["id"] == entry["section"]), None)
@@ -446,8 +694,8 @@ def write_vocal(project, lyrics, arrangement, rng, base=None):
             continue
         arr = arrangement.get(sec["id"]) or {}
         chord_events = arr.get("chords") or [(0, 0.0, "I")]
-        sec_start = (sec["startBar"] - 1) * 4.0
-        role = str(sec.get("role") or re.sub(r"\d+$", "", sec["id"])).lower()
+        sec_start = (sec["startBar"] - 1) * bpb
+        role = canon_role(sec.get("role") or re.sub(r"\d+$", "", sec["id"]))
         bars = int(sec["bars"])
         lines = [ln.get("text", "") for ln in entry["lines"]]
         lines = [ln for ln in lines if syllables(ln)]
@@ -458,32 +706,46 @@ def write_vocal(project, lyrics, arrangement, rng, base=None):
         ops = ROLE_OPS.get(role) or ROLE_OPS["verse"]
         op_set = ops[min(idx, len(ops) - 1)]
         theme = theme_b if role == "chorus" else theme_a
-        register = REGISTER.get(role, 0.0)
-        density = DENSITY.get(role, 0.55)
-        per_line = max(2, int(round(bars / len(lines))))
+        energy = float(sec.get("energy") or 0.6)
+        # 情绪曲线：同一角色在不同能量的段落里，音区和密度跟着段落走
+        # 抬音区幅度：(energy-0.6)*3 而不是 *6。原来是 *6，副歌再多吃 +1.8、
+        # 主歌再让 -0.6，实际落差被放大到 9 个音级 = 9 半音，超语料实测 6.0。
+        register = int(round(REGISTER.get(role, 0.0) + (energy - 0.6) * 3))
+        density = clamp(DENSITY.get(role, 0.55) * (0.85 + 0.3 * energy), 0.25, 0.95)
+        # 每句占几小节：不再强制 ≥2 小节。原来 max(2,…) 会让 7 字句拉成 2 小节
+        # （7 个字唱 8 拍，拖得不像人唱），而且 4 小节段只塞得下 2 句，后两句被
+        # 静默丢掉（一个段 28 字只出 14 个音）。现在 1 小节 1 句，装不下就在下面裁句。
+        per_line = max(1, int(round(bars / max(1, len(lines)))))
 
+        rows = []
         for li, line in enumerate(lines):
             line_bar = li * per_line
             if line_bar >= bars:
                 break
             span_bars = min(per_line, bars - line_bar)
-            beats = span_bars * 4.0
+            beats = span_bars * bpb
             op = op_set[min(li, len(op_set) - 1)]
             last_line = li == len(lines) - 1
             stretch = 1.35 if op == "stretch" else 1.0
-            rhythm = _rhythm(len(syllables(line)), beats, rng, cells,
-                             density=0.32 if op == "stretch" else density,
-                             final=last_line, stretch=stretch)
+            # 一字一音：每句的字数决定这一句的平均密度（7 字 / 4 拍 = 1.75），
+            # 角色密度只当保底。不这样做，7 字句在 4 拍里先铺 2 个音再靠
+            # 「劈半」硬凑 7 个，切分就乱了。
+            n_syl = len(syllables(line))
+            line_density = clamp(max(0.32 if op == "stretch" else density,
+                                     n_syl / max(1.0, beats)), 0.3, 2.6)
+            rhythm = _rhythm(n_syl, beats, rng, cells,
+                             density=line_density,
+                             final=last_line, stretch=stretch, bpb=bpb)
             developed = develop(theme, op, rng) if op != "climb" else develop(theme, "sequence", rng, k=2)
             local_events = [(b - line_bar, beat, sym) for b, beat, sym in chord_events
                             if line_bar <= b < line_bar + span_bars]
             if not local_events:
-                local_events = [(0, 0.0, _chord_at(chord_events, line_bar * 4.0))]
+                local_events = [(0, 0.0, _chord_at(chord_events, line_bar * bpb, bpb))]
 
             center = (lo + hi) / 2.0 + register
             base_pitch = int(clamp(round(center), lo, hi))
             steps = fit(developed["steps"], len(rhythm), rng)
-            cad = cadence_target(_chord_at(chord_events, line_bar * 4.0 + beats - 0.5), key, lo, hi) \
+            cad = cadence_target(_chord_at(chord_events, line_bar * bpb + beats - 0.5, bpb), key, lo, hi) \
                 if last_line else None
             pitches = realize(steps, scale, base_pitch, local_events, key, rhythm, rng,
                               lo, hi, cadence_pitch=cad)
@@ -491,21 +753,25 @@ def write_vocal(project, lyrics, arrangement, rng, base=None):
                 # 扩展手法：句尾再顶一下（副歌最后一句的高潮）
                 top = min(hi, max(pitches) + 2)
                 pitches[-1] = min(scale, key=lambda x: abs(x - top))
+            rows.append({"line": line, "li": li, "op": op, "rhythm": rhythm,
+                         "pitches": pitches, "local_events": local_events,
+                         "developed": developed, "base_beat": sec_start + line_bar * bpb})
+        if not rows:
+            continue
 
-            base_beat = sec_start + line_bar * 4.0
-            chars = syllables(line)
-            for (pitch, onset, dur), ch in zip(zip(pitches, [r[0] for r in rhythm],
-                                                   [r[1] for r in rhythm]), chars):
-                t = (base_beat + onset) * spb
-                lead_notes.append((int(pitch), t, dur * spb * 0.95, 104))
-                lead_meta.append({"char": ch, "pitch": midi_to_note(int(pitch)),
-                                  "start": round(t, 3), "duration": round(dur * spb * 0.95, 3),
-                                  "beat": round(base_beat + onset, 3),
-                                  "section": sec["id"], "op": op,
-                                  "line": li, "contour": developed.get("contour")})
-            melody_plan.append({"section": sec["id"], "line": li, "op": op,
-                                "contour": developed.get("contour"),
-                                "notes": len(rhythm)})
+        # 第一次副歌的整段最高音先记下来，作为后面每次副歌首句的「钩子」。
+        if role == "chorus" and idx == 0:
+            state["chorus_top"] = max(p for row in rows for p in row["pitches"])
+            state["chorus_first"] = int(rows[0]["pitches"][0])
+        _apply_hook(rows, role, state, key, scale, lo, hi)
+
+        # 音区落位放到全部段落写完之后再算（见循环后的 _place_registers）：
+        # 逐段落当场 shift 会在 hi 处被 clamp 掉，副歌顶不上去还看不出来。
+        pending.append((sec, role, rows))
+
+    _place_registers(pending, scale, lo, hi)
+    for sec, role, rows in pending:
+        _emit_section(sec, role, rows)
 
             # 和声不在旋律里「顺手」生成：写死低三度会跟和弦打架，也剪不掉糊成一团的音。
             # 统一由 harmonize.plan 在整首歌写完之后按段落、按和弦编排（见 compose）。

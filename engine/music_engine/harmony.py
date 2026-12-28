@@ -16,6 +16,7 @@
 import itertools
 import re
 
+from .roles import canon_role
 from .util import MAJOR, MINOR, parse_chord, scale_pcs
 
 # 和弦进行（罗马数字，b 前缀表示降级；大小调都能用）。
@@ -194,6 +195,7 @@ def chord_beats(bpm, role, bars, energy=0.6, half_bar=False):
     100–140 每 1 或半小节；>140 的情歌/摇滚主歌回到 2 小节，
     避免 155 BPM 下每拍一个和弦把歌切成碎块。
     """
+    role = canon_role(role)
     bpm = float(bpm or 100)
     if bars <= 4:
         return 4.0
@@ -347,6 +349,7 @@ def _apply_cadence(events, key, rng, role, bars, final_section, energy):
 def plan_progression(genre, key, role, bars, rng, half_bar=False, pack=None,
                      bpm=None, energy=0.6, final_section=False):
     """返回 [(bar, beat, symbol)]。bar 从 0 开始，beat 0–4。"""
+    role = canon_role(role)
     fam = _family(genre)
     pool = []
     flavors = []

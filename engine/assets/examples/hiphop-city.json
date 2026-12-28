@@ -1,0 +1,32 @@
+{
+  "id": "hiphop-city",
+  "title": "夜晚街道·城市说唱",
+  "description": "Boom Bap 城市说唱：夜晚街道与没说完的梦想",
+  "tags": [
+    "hiphop",
+    "说唱",
+    "城市",
+    "夜晚",
+    "励志"
+  ],
+  "text": "写一首城市说唱，关于夜晚的街道和没说完的梦想，速度 90，Am，4/4拍，32小节。要励志、真实、带一点思念，flow 稳一点不要太赶。鼓要 boom bap 的厚重感，采样用温暖的电钢和低音贝斯，让人听了有劲。",
+  "brief": {
+    "genre": "hiphop",
+    "bpm": 90,
+    "key": "Am",
+    "meter": "4/4",
+    "bars": 32,
+    "modifiers": [
+      "温暖",
+      "励志",
+      "思念",
+      "夜晚",
+      "城市"
+    ],
+    "theme": "夜晚的街道和没说完的梦想",
+    "language": "zh",
+    "voice": "feiyu",
+    "vocalStyle": "cute",
+    "notes": "Boom Bap 鼓组，电钢采样 + 低音贝斯；flow 稳。"
+  }
+}

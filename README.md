@@ -1,11 +1,6 @@
 # dsh-music
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-
 DSH 音乐模式插件：**选曲风 → 写歌词 → 生成伴奏与人声 → 粗混 → 导出 DAW 工程包**。
-
-本仓库是 **DSH Music 1.0.3 完整版源码**，MIT 许可，免费使用与再分发。
-装在 DeepSeek Harness（DSH）里，全部计算在本机完成。
 
 - 模型做制作人（曲风、结构、歌词、参数）；本地 Python 引擎做乐手与混音师。
 - 人声接本地「肥鱼声音服务」（TTS / RVC / 按谱唱歌）：
@@ -28,23 +23,7 @@ DSH 音乐模式插件：**选曲风 → 写歌词 → 生成伴奏与人声 →
 
 ## 安装
 
-### 一键安装（推荐，1.0+）
-
-1. 用 `git clone` 拿到本仓库，或下载 zip **整个解压**到一个普通目录（不要在压缩包里双击）。
-2. 双击 `一键安装.cmd`。脚本会自动找 DSH profile、安装 tgz、建 Python venv、装依赖、补 `dsh.profile.bundles`，最后跑一遍体检。
-3. 完全退出 DSH 再打开，选「音乐模式」，对 agent 说：`跑 music_doctor`。
-
-只想先看会装什么、不落盘：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -CheckOnly
-```
-
-装不上看 [`docs/安装指南-v1.0.md`](docs/安装指南-v1.0.md)；报错原文查 [`docs/错误手册.md`](docs/错误手册.md)；三个开箱工程在 [`examples/`](examples/README.md)。
-
-### 手动安装（开发者 / 从源码）
-
-#### 1. 引擎依赖
+### 1. 引擎依赖
 
 Linux/macOS：
 
@@ -61,7 +40,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1
 脚本会建 venv、装 Python 包、把 skill 复制到 `~/.dsh/skills/`。
 系统包（ffmpeg/fluidsynth/SoundFont）需要包管理器安装；脚本会提示命令。
 
-#### 2. 肥鱼声音服务（唱歌必需）
+### 2. 肥鱼声音服务（唱歌必需）
 
 按仓库 `server/INSTALL_AGENT.md` 部署；Windows + WSL2 + CUDA 是官方验证路线。
 模型（TTS 7.5 GB + RVC 90 MB）可以先用本插件的下载器拉到本地：
@@ -75,7 +54,7 @@ python scripts/download_voice_models.py --dest D:/feiyu/server/models
 
 配置 `voiceApiKeyFile` 指向服务的 `.runtime/voice-service/api_key.txt`。
 
-#### 3. 插件
+### 3. 插件
 
 ```bash
 cd /path/to/dsh-music
@@ -85,13 +64,13 @@ pnpm pack
 然后在创造模式里：
 
 ```
-plugin_manager.install_bundle { spec: "file:<绝对路径>/dsh-music-1.0.0.tgz", enabled: true }
+plugin_manager.install_bundle { spec: "file:<绝对路径>/dsh-music-0.1.0.tgz", enabled: true }
 ```
 
 没有 `plugin_manager` 时：把包加入 profile 的 `package.json` 依赖与 `dsh.profile.bundles`，
 再 `pnpm install` 并重启 DSH。
 
-#### 4. 音乐模式
+### 4. 音乐模式
 
 bundle patch 里已包含 `preset-music`（显示名「音乐模式」）。重连后在模式选择器里选择。
 skill 会被复制到 `~/.dsh/skills/music-production/`。
@@ -102,7 +81,7 @@ skill 会被复制到 `~/.dsh/skills/music-production/`。
 - id: dsh-music
   name: dsh-music
   config:
-    enginePort: 17890   # 被别的程序占用时改成别的空闲端口，否则引擎起不来
+    enginePort: 17890
     projectsRoot: "D:/Music/dsh-music"
     venv: "C:/Users/you/.local/share/dsh-music/venv"
     soundfont: "C:/soundfonts/FluidR3_GM.sf2"
@@ -174,7 +153,13 @@ vm 隔离的是程序结构，不是恶意代码，不要拿它跑不可信来�
 | music_project | 建/开/列工程 |
 | music_lyrics | 歌词写入与校验 |
 | music_compose | 伴奏 + 人声旋律 MIDI |
-| music_render | MIDI → WAV |
+| music_score | 符号链：导出/修改/写回 ABC 乐谱（和弦 + 主旋律 + 歌词音节）；apply 后 compose 按谱写向 |
+| music_plan | 总谱 plan.yaml：导出/校验/写回整首歌计划（tempo/key/meter/段落/能量/和弦/歌词），改完立即重编 |
+| music_brief | 创作简报 Brief 契约：自然语言 → 结构化制作规格（schema/parse/validate/create/examples/getExample）+ 8 条例库；先计划再生成 |
+| music_refine | 多 pass 择优编曲：同 brief 生成 1–8 个候选 take，按硬标准+旋律/和声/律动/分层软分选优并重放胜者，写 report/refine-v1.json |
+| music_qc | 成片质检：响度/真峰/削波/响度范围/立体声/频段等 ≥12 项逐项 pass-warn-fail + 0–100 分 + 修改提示，写 report/qc.json |
+| music_studio | 四步制作台地址（/studio）：01 构思 → 02 规划 → 03 编曲 → 04 成片，浏览器打开即用（单文件离线） |
+| music_render | MIDI → WAV（线程并行 + 增量缓存，music_refine 与 music_qc 见 0.21.0 节） |
 | music_notes | 钢琴卷帘：按小节+拍改音符（get/add/set/remove/move/transpose/velocity/duration/quantize/humanize） |
 | music_patterns | Pattern/Playlist：抓乐句 → 摆到 startBar → 展开成整曲 MIDI |
 | music_sampler | 通道机架：注册自有采样当乐器（pitch）或鼓/音效（oneshot）；也能直接吃 `libraryId` |
@@ -184,10 +169,14 @@ vm 隔离的是程序结构，不是恶意代码，不要拿它跑不可信来�
 | music_vocals | 唱歌（`part: lead` 主唱 / `harmony` 和声轨）/ 念白 / `mode:"import"` 导入外部干声 |
 | music_harmony | 和声编排（分和声）：按段落/和弦给主旋律配和声，剪掉糊成一片的音；`show`/`clear` 管现有编排 |
 | music_vocal_doctor | 人声体检：哑音/拖尾/重叠/缺口/走音；`fix` 直接出一份修好的干声，`suggest` 给只能重唱的谱面建议 |
+| music_vocal_score | 虚拟歌手编辑器数据面：音符/歌词→声母韵母音素、音素时值与力度、18 个演唱参数、参数曲线、风格、retake、撤销 |
+| music_vocal_render | 按谱面重新合成歌声（参数化 WORLD 重合成）：音素时值/气声/张力/真假声/共振峰/颤音/滑音全生效，带可核查的测量报告 |
+| music_vocal_editor | 编辑器地址：浏览器打开就是钢琴卷帘 + 音素条 + 参数曲线 + 表情板 |
 | music_vocal_finish | S5 收尾：分和声 → 体检 → 修补 → 复扫 → 重唱建议（可选调教），写 `report/vocal-finish-*.json`，gate S5 读它 |
 | music_tune | 调教：滑音/颤音/句尾/力度/气口 + WORLD 重合成 + 真实感混音链 |
 | music_yutiao | 语调教：按汉语声调重写音高线，让唱歌的人声开口说话（时长不变；`dryRun` 先看声调表） |
 | music_tunefile | 与洛天依的工程文件互通：导出 `.svp`/`.vsqx` 给她唱，或把改好的音符读回来 |
+| music_synthv | 用 Synthesizer V（Sharp / Studio 2 Pro）渲染干声：导出 `.svp` → 拉起编辑器 → 尽力自动点「导出为文件」→ 等 WAV；点不到会提示手动点一次，再 `action=collect` 收结果 |
 | music_fx | 每轨效果链（preset 一键套 / set 自写 EQ·压缩·混响·延迟） |
 | music_bus | 混音台路由：分组总线、send、按角色自动套链（干这步之前先听） |
 | music_automation | 自动化曲线（gain/pan/lowpass/highpass，按小节定位，master 是总线淡出） |
@@ -328,6 +317,137 @@ music_library op=use project="<工程>" id="<12 位 id>"
 **乐理库**：`music_theory` 提供 11 个主题，内容重写自 AI_MIDI Library 的结构与要点（Apache-2.0），
 不复制原文；它是给 agent 在 `music_compose` 之前读的，不改变生成结果，除非 agent 据此改参数。
 
+## 旋律与歌词校准（0.19.1，pshare.cc 语料）
+
+从 pshare.cc 扒了 70 个 Pocket Singer 工程（AES-ZIP → ACE JSON，29 561 个相邻音、
+1203 句中文歌词），量完把数字写回生成器；改动全部集中在
+`engine/music_engine/melody.py` 与 `lyrics.py`，没有新增依赖。
+
+- `make_theme` 不再「clamp ±3 + 16% 跳进」，改成按语料音级分布抽（同音 32%、级进 71%、
+  三度 15%、五度 5%、八度 0.8%），下行权重略大于上行（语料下行多约 10%），
+  并用最常见的辅助音细胞（`0 -2 0 -2`）起手。
+- `_gen_cell` 按语料的起音间隔走（八分 40%、十六分 27%、四分 15%、附点八分 10%），
+  不再从位置池均匀抽；削音符时不再优先删十六分（以前会把 27% 的十六分砍到 12%）。
+- `realize` 允许四/五度跳进存活（原来 >2 级一律压回，五度几乎不可能出现）。
+- `DENSITY` 收到副歌 0.70 / 主歌 0.50：语料里高音段密度只比低音段高 3%，
+  副歌靠抬音区（实测差 6 半音，`REGISTER` 原本就是 ±3，保留）不靠加音符。
+- `validate_text` 去掉「字数必须是 4 的倍数」，改成 2–14 字判定（语料句长中位 7）；
+  押韵门槛从「副歌全同辙」改成主歌覆盖 ≥50%（语料单曲主韵覆盖中位 0.33）；
+  新增 `lengthProfile`（句长画像）与 `filler`（每百字衬词率，语料 3.85，>10 报警）。
+
+自检（`music_compose` 8 个 seed 池化，984 个相邻音）：同音 29.0%、级进 62%、
+三度 22.7%、跳进 ≥7 半音 7.4%、下行/上行 0.99、副歌比主歌高 5.7 半音。
+测量脚本与完整报告在 `飞鱼p/tmp/pshare/`（`FINDINGS.md`、`bench_melody.py`）。
+
+## 更好用、更快、更可验收：Brief / 择优编曲 / 质检 / 制作台 / 提速（0.21.0）
+
+这一版把 ACE Music v1 Flash 的「先计划再生成」「可验收的结果」「流式出片的体感」三条经验
+落到规则编曲引擎里。**没有神经网络权重、没有音频生成模型**——速度和音质的代差依然存在，
+本版只减少「工具链自身」的浪费，并把能自动检查的部分自动化。
+
+- **Brief 契约（`music_brief`）**：一句自然语言 → 结构化制作规格（title/genre/bpm/key/meter/
+  bars/modifiers/theme/language/voice/vocalStyle/lyrics/structure/notes/seed 15 字段）；
+  `action=parse` 只解析、`validate` 归一化并报错、`create` 真正建工程（可选立即编曲）。
+  内置 8 条示例（citypop/国风/民谣/说唱/lo-fi/摇滚/synthwave/儿歌），可 `examples`/`getExample` 取用。
+  规则启发式，不调用大模型；详见 `docs/BRIEF.md`。
+- **多版本择优编曲（`music_refine`）**：同一 Brief 生成 1–8 个候选 take，每个 pass 走完整
+  choose-compose 与硬标准体检，再按侧重（`focus`: balanced/vocal/groove/layers）加权
+  旋律/和声/律动/分层软分，胜者自动重放写回工程（`project.seed`、`project.refine`、
+  `report/refine-v1.json`）。为此 `compose` 改为按角色隔离随机流（同 seed 逐轨可复现，
+  换 seed 全轨变化；含 `keep` 段级 retake 时保留段逐音不变）。
+- **成片质检（`music_qc`）**：对母带/混音/任意 wav 做 16 项机器体检——响度偏差、真峰值、
+  削波、直流偏置、静音、立体声相关度、波峰因数、响度范围、左右平衡、频谱质心、sub+bass/
+  air/lowmid+mid 频段、峰值、数值有限性、时长——逐项 pass/warn/fail，0–100 分 + 修改提示，
+  写 `report/qc.json`；`music_master` 落盘后自动跑一次并把 verdict/score 放进返回的 `qc` 字段；
+  `tools/music_gate.py` 的 S6 阶段会读取它并给出对应裁决。详见 `docs/QC.md`。
+- **母带响度修复**：原 `master.py` 把增益上限一刀切在 6 dB，mix 在 -15~-18 LUFS 时目标
+  -10 LUFS 永远差 2–3 LU（质检如实判 fail）。现上限放到 15 dB，由前瞻限幅 + 真峰值复核守上限；
+  12 小节 citypop 实测 `lufsOut` 从 -12.47 提到 -10.41（16 小节端到端 -10.63），真峰值
+  -1.05 dBTP，QC pass 100 分。`overCompressed` 改为「crest 掉 >3 dB 且输出 crest <8 dB」
+  同时成立才报，避免把正常响度目标的限幅误报成压扁。
+- **提速**：
+  - `music_render` 默认多线程并行（最多 min(轨数, CPU, 4) 条轨各自起 fluidsynth 子进程；
+    `DSH_MUSIC_RENDER_WORKERS` 1–8 或参数 `workers` 可覆盖），并加**增量缓存**
+    `audio/render-v1/.render-manifest.json`：按轨指纹（音符/音色/FX/采样文件 stat 等）跳过
+    未变轨，`force:true` 全重渲。实测 6 轨工程冷渲 workers=4 3.9 s（串行 8.7 s，约 2.2×），
+    热缓存 0.02 s，只改 `midi/keys.mid` 0.9 s 只重渲键盘轨；**输出采样与原串行逐轨完全一致**
+    （max|diff| = 0）。
+  - `music_mix` 仍约 5–8 s（混响/延迟/真峰值计算是主要开销）；完整 `brief→refine→render→mix→
+    master(自动QC)→gate` 的 16 小节实测 HTTP 端到端约 18 s（不含人声合成与导出）。
+- **四步制作台（`music_studio` → `/studio`）**：单文件 180 KB、零外链、原生 JS，对着本地引擎
+  跑通「01 构思（自然语言/表单）→ 02 规划（plan.yaml + ABC）→ 03 编曲（多版本择优）→
+  04 成片与质检（渲染/混音/母带/质检 + 试听下载）」并同步显示每一步真实结果与耗时；
+  新增 `/v1/panel/*` 面板路由与 `_resolve_project` 安全解析。详见 `docs/STUDIO.md`。
+- **自检**：`tools/test_standards.py` 27 项 PASS；`node tools/test_code_mode.mjs` 13 项 PASS；
+  `brief` 45 项单测；`qc` 全量脚本全 PASS（约 143 项，含坏样本与闸门 S6）；`refine` 脚本 PASS；
+  HTTP 冒烟与端到端脚本 PASS。测量机为 Windows 本机，实际耗时随负载波动。
+
+## 先写谱，再出声：总谱、ABC 乐谱与段级 retake（0.20.0）
+
+借鉴 ACE Music v1 Flash 的「Plan → Symbolic Score → Render」分层（论文 arXiv:2612.40640）：
+把「写计划 / 写谱」从「渲染」里拆出来，让中间产物人能读、能手改、能回放。
+**本插件仍是规则 + 符号编曲引擎**（无神经网络权重、无音频生成模型），因此这层借鉴落在
+可编辑性与可控性上，速度/音质的代差不是换一个模块能补的。
+
+- **总谱 `plan.yaml`（`music_plan`）**：`action=get` 把工程导出成 `<工程>/plan.yaml`
+  （title/genre/tempo/key/meter/seed/brief、vocal 音色、sections 的 bars/energy/罗马数字
+  和弦/该段歌词，带中文注释）。改完 `action=apply` 先校验（非法 tempo/调性/拍号/和弦/小节越界
+  会带字段名报错且不写盘），写回 `project.json` 后立即 compose；`reset` 清掉自定义和弦。
+  和弦留空的段沿用自动和声；`chords: [i, bVI, bIII, bVII]` 这样的每小节一和弦会写进
+  `project.planChords`，优先于自动和声进行、低于 ABC 乐谱。
+- **ABC 乐谱（`music_score`）**：`get` 导出可读 ABC（调号/拍号/和弦标记 `"Am"` 或罗马数字、
+  旋律音符、`w:` 歌词）；`apply` 校验同调性/同拍号且不超总小节后写 `score/score.abc` 并
+  用同一套旋律/音节写回 `midi/vocal.mid` 与 `analysis/vocal-align.json`；之后 compose 的伴奏
+  跟着谱里和弦走、人声跟着谱里旋律走（一字一音对齐歌词，超出自动补音/告警）；`clear` 回自动编曲。
+  `plan < sections/chords < score(ABC)`，优先级唯一。
+- **段级 retake（`music_compose` 的 `keep`）**：`keep: ["intro1","verse2"]` 或 `"verse"`/`"chorus"`，
+  保留段的时间范围内音符逐音沿用上一版 `midi/*.mid`（全部轨，含人声及 `vocal-align` 元数据），
+  其余段用新 `seed` 重编。要求 tempo/meter/key 与上次一致、保留段位置小节数未变、且没写入
+  ABC 乐谱；不满足会直接报错而不是悄悄错位。每次编曲追加 `project.takes`（seed、keep、
+  段落签名，最多 20 条）供追溯。
+- 自检（`engine/music_engine/abcscore.py`、`planner.py`）：ABC 往返测试（38 音符/44 和弦全等）、
+  改谱 e2e（改和弦/旋律/歌词后 MIDI/align 跟随、K 头不一致被拒）、总谱 e2e（改 tempo/key/meter/
+  bars/歌词/和弦后全部生效，8 类非法输入被拒）、retake e2e（保留 111 鼓/16 贝斯/40 键盘/29 人声音符
+  逐音全等，非保留段换 seed 全改，3 类越界保护触发）。
+
+## 编曲与作词的出厂标准（0.19.2，每次自动生效）
+
+新增 `engine/music_engine/standards.py`：编曲分层表、作词句数句长表、判定阈值都只在这一个文件里，
+`music_compose` / `music_lyrics` / `tools/music_gate.py` 三处共用。它不重复定义分层——
+`plan_layers` 仍是唯一的分层算法，`standards` 只负责量、判、报。
+
+**标准不只是文档，compose 时会执行：**
+
+- `arrangement.plan_layers` 调整：节奏吉他阈值 0.55→0.45（主歌也有吉他，不再副歌突然加轨）；
+  intro/outro 只撤 bass 与 pad、保留鼓的镲与吉他 riff；主歌去掉 pad（铺底留给预副歌）。
+- 新增 `arrangement.apply_layers`：按每段的 `layers` 真删掉不该出现的层的音符（人声/和声不动），
+  intro 永远听不到贝斯，与 seed 无关。
+- `melody` 的 `REGISTER` 落差修正 + 新增 `_place_registers`：全曲写完后把副歌整段平移到
+  「主歌均值 +6 半音」，顶到音域上限时反向压低主歌让位——实测副歌抬音区从 +9.1 收敛到 +5.5。
+- `melody` 的 `_apply_hook` 改为对齐「第一次副歌首音」而不是「上一段首音」（原来会把副歌拽回主歌高度）。
+- 一字一音修好了：原来 `per_line` 下限是 2 小节，7 字句被拉长、4 小节段只唱 2 句、后两句静默丢弃；
+  现在每句按 `bars/句数` 分小节、密度按字数自适应，pop 单曲每段 14 → 28 个音（7 字 × 4 句）。
+- `standards.report()` 在 `apply_policy` + `apply_layers` **之后**量（顺序错了就量到过滤前的谱面），
+  结果写进 `project["standard"]`，`music_compose` 返回值直接带出来。
+
+**判定表**（`standards.py` 里改一处，三处一起变）：
+
+| 项 | 门限 |
+| --- | --- |
+| 副歌层数 | ≥ 4（pop 实测 6、rock 7），且不少于主歌 |
+| 副歌抬音区 | 4–7 半音 |
+| 副歌密度比 | 0.85–1.25 |
+| 前奏 | 2–4 层、≤ 12 音/小节 |
+| 作词句数 | verse 4–8 / chorus 4–6 / bridge 2–4 / prechorus 2–4 |
+| 作词句长 | 4–10 字（副歌 4–9），全曲中位 6–8 |
+| 主韵覆盖 | ≥ 0.34 全曲 / ≥ 0.50 副歌 |
+| 衬词密度 | ≤ 10 个/百字 |
+| 钩子复现 | ≥ 2 次副歌 |
+
+自检：`tools/test_standards.py` 27 项断言全过（含 4 个编曲反例、作词越界/衬词/钩子回归、
+端到端 create→set_lyrics→compose→gate）；`music_gate --stage S3,S4` 18 PASS / 1 WARN / 0 FAIL；
+15 个曲风逐一 compose 成功、`standard.arrangement.ok` 全 True（folk 抬音区 +7.4 属已知 warn）。
+
 ## Remix（自动重做）
 
 ```
@@ -465,6 +585,45 @@ SVS 输出普遍比谱面晚 50–150 ms（起唱延迟）。`music_vocals` 会�
 A/B 拼贴（`vocal-ab-*`）和调教干声不会被当成主唱。
 
 成本：2 分钟人声在 4 核 CPU 上约 25–40 s（WORLD 分析占七成），不需要 GPU。
+
+## 虚拟歌手编辑器（钢琴卷帘 + 音素 + 演唱参数）
+
+`music_tune` 改的是「整首按风格批量调」，改不到「这一个字的声母太长」「这一句气声要收」。
+编辑器补的就是这一层：**谱面（音符 + 音素 + 参数 + 曲线）成为唯一真源**，工具和界面都改它，
+`music_vocal_render` 按它重新合成。
+
+```
+music_vocal_score  { project: "zuo", op: "build" }        # 从已有干声/对齐表建谱
+music_vocal_editor { project: "zuo" }                      # 拿地址，浏览器里改
+music_vocal_render { project: "zuo", mode: "both" }        # 按谱面真唱一遍
+```
+
+| 模块 | 内容 |
+| --- | --- |
+| 数据 | `<工程>/vocal/score.json`：notes（start/dur/midi/lyric/pinyin/tone/seed）、每音 phonemes（初始/韵母/coda 的时长、锁、gain）、18 个参数（全局 + 音符级）、19 条曲线 lane、风格与预设、revision |
+| 音素 | 402 个合法普通话音节逐字拆声母韵母带声调；声母时长按类型定比例（爆破 0.14 / 擦塞擦 0.28 / 鼻边半元 0.20），单音素可拖、可锁、可单独加响 |
+| 合成 | WORLD 帧级：音素时值做时间重映射，参数落到 f0（颤音/滑音/共振峰/性别）、频谱包络（张力/开口度/前元音）、非周期成分（气声/真假声），再按风格走真实感链 |
+| 曲线 | `pitch` 用 cents（±1200），其余 0..1；优先级：曲线 > 音符级 > 风格 > 全局 > 默认 |
+| 界面 | 单文件页面由引擎直接供（`/vocal/editor`）：钢琴卷帘、音素条、曲线区、18 参数检查器、2D 表情板、渲染报告卡；快捷键 空格/Delete/Ctrl+Z/Ctrl+S/方向键 |
+
+实测（本机 CPU，`zuo` 那首 395 音 / 168.7 s）：整首 dry+mix 渲染首次 **170.8 s**，
+引擎跑热之后 **94–98 s**（≈0.56× 实时）；唱出音高中位偏 **2.62 音分**、p90 **9.67 音分**
+（371 个音可测）。另外 23 个音是气声/噪声、1 个短音测成整八度，报告里标
+`pitchValid: false` + `pitchReason` 并排除在统计外——不报假数字。
+
+混音时的优先级：渲染出的 `vocal-edit-mix-*` > 调教成品 `vocal-tuned-*` > 原始 SVS
+`vocal-*-v1`（`_collect_vocals` 的 rank），并且已经过真实感链的成品不会再套一遍 `vocal_chain`。
+
+真正的边界：这是**参数化重合成**，不是端到端神经声码器。音色上限由源干声决定——
+换音色仍要先 SVS/RVC 唱一版；单个音素拉伸超过 ±60% 会听出颗粒感；不做 VST3/ARA2（走导出干声回 DAW）。
+与 Synthesizer V Studio Basic 的逐项对照、完整 API 与已知限制见 [docs/vocal-editor.md](docs/vocal-editor.md)。
+
+![编辑器界面](docs/vocal-editor-shot.png)
+
+自测四个脚本（全绿才算没退化）：`tools/test_vocalscore.py`（138 项）、
+`tools/test_vocalrender.py`（参数/确定性/格式，约 60 s）、
+`tools/test_vocal_editor_e2e.mjs`（真开无头 Edge 拖音符/音素/曲线再从接口核对）、
+`tools/test_vocal_editor_render.mjs`（真点「预览」，验报告卡与音频 URL），跑法见同目录文档。
 
 ## 人声后期：分和声、去哑音、补音（0.16.0 → 0.17.0）
 

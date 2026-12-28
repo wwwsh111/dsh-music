@@ -13,6 +13,8 @@
 事件格式：(beat_in_section, lane, velocity)，beat 以四分音符为单位。
 """
 
+from .roles import canon_role
+
 GM = {
     "kick": 36, "snare": 38, "rim": 37, "clap": 39,
     "hat": 42, "open_hat": 46, "pedal_hat": 44,
@@ -324,9 +326,11 @@ def genre_variant(genre, energy, brief=""):
     return None
 
 
-def _steps(score):
+def _steps(score, beats_per_bar=4.0):
     out = []
     for i, ch in enumerate(score[:16]):
+        if i * 0.25 >= beats_per_bar - 1e-9:
+            break
         if ch in "Xxgo":
             vel = {"X": 118, "x": 96, "g": 44, "o": 100}[ch]
             out.append((i * 0.25, vel))
@@ -338,11 +342,11 @@ LANE_GAIN = {"hat": 1.14, "open_hat": 1.10, "ride": 1.12, "crash": 1.12,
              "shaker": 0.75, "kick": 1.0, "snare": 1.0}
 
 
-def _lane_hits(pattern, bar_offset_beats=0.0):
+def _lane_hits(pattern, bar_offset_beats=0.0, beats_per_bar=4.0):
     hits = []
     for lane, score in pattern.items():
         g = LANE_GAIN.get(lane, 1.0)
-        for beat, vel in _steps(score):
+        for beat, vel in _steps(score, beats_per_bar):
             hits.append((bar_offset_beats + beat, lane, int(min(127, round(vel * g)))))
     return hits
 
@@ -376,21 +380,21 @@ def _fill(style, rng, energy, bar_beats=4.0):
         for i in range(n):
             hits.append((start + i * 0.25, toms[i % len(toms)], 100 - i * 2))
     elif style == "kick_run":
-        # 低能量段落的出口：底鼓 8 分推 4 拍，比军鼓滚奏更「闷」更稳
-        for i in range(4):
+        # 低能量段落的出口：底鼓 8 分推满一小节，比军鼓滚奏更「闷」更稳
+        for i in range(max(1, int(round(bar_beats)))):
             hits.append((float(i) * 1.0, "kick", 100 + i * 2))
     elif style == "crash_hit":
         hits.append((0.0, "crash", 104))
-        hits.append((2.0, "kick", 104))
+        hits.append((min(2.0, max(0.0, bar_beats - 1.0)), "kick", 104))
     elif style == "drop_out":
         hits.append((0.0, "kick", 110))
-        hits.append((2.0, "snare", 108))
+        hits.append((min(2.0, max(0.0, bar_beats - 1.0)), "snare", 108))
     return hits
 
 
-def _open_hat_lift(hits, rng):
+def _open_hat_lift(hits, rng, beats_per_bar=4.0):
     """段落切换前最后一个 8 分踩镲开着，进场更「抬」。"""
-    hits.append((3.5, "open_hat", 96))
+    hits.append((max(0.0, beats_per_bar - 0.5), "open_hat", 96))
     return hits
 
 
@@ -411,13 +415,16 @@ def _apply_swing(hits, swing):
 
 
 def section_groove(genre, role, bars, rng, energy=0.6, brief="", phrase=4, variant=None,
-                   swing=0.0):
+                   swing=0.0, beats_per_bar=4.0):
     """生成一个段落的鼓事件（beat 相对段落起点）。
 
     variant：整首歌选定的那套鼓（pick_variant 的结果）；不传则按能量现选。
     每个乐句的后半换一次微变化，第二个乐句起再叠一层，所以 8 小节不会听起来是
-    同一小节复制 8 遍。
+    同一小节复制 8 遍。beats_per_bar 不为 4 时，4/4 写的 16 步谱面按「前几拍」
+    截取（3/4 会自然落成 kick 1/3、snare 2 的三拍律动）。
     """
+    bpb = float(beats_per_bar or 4.0)
+    role = canon_role(role)
     fam = variant or genre_variant(genre, energy, brief) or family_for(genre)
     role_key = role if role in fam else ("chorus" if energy >= 0.8 else "verse")
     pattern = fam.get(role_key) or fam.get("verse")
@@ -426,7 +433,7 @@ def section_groove(genre, role, bars, rng, energy=0.6, brief="", phrase=4, varia
 
     hits = []
     for bar in range(bars):
-        bar_beats = bar * 4.0
+        bar_beats = bar * bpb
         bar_in_phrase = bar % phrase
         level = 0
         if bar_in_phrase >= max(1, phrase // 2):
@@ -434,35 +441,36 @@ def section_groove(genre, role, bars, rng, energy=0.6, brief="", phrase=4, varia
         if bar >= phrase:
             level = 2
         pat, extra = _mutate(pattern, rng, level) if level else (pattern, [])
-        hits += _lane_hits(pat, bar_beats)
+        hits += _lane_hits(pat, bar_beats, bpb)
         for t, lane, v in extra:
-            hits.append((bar_beats + t, lane, v))
+            if t < bpb - 1e-9:
+                hits.append((bar_beats + t, lane, v))
         last_of_phrase = bar_in_phrase == phrase - 1
         # 段落第一小节给一个 crash；bridge/solo 用 ride 而不是踩镲
         if bar == 0 and role_key != "bridge":
             hits.append((bar_beats, "crash", 100 if energy > 0.7 else 88))
         if last_of_phrase and bar != bars - 1:
             if energy >= 0.75:
-                hits += [(bar_beats + t, l, v) for t, l, v in _fill("tom_run", rng, energy)]
+                hits += [(bar_beats + t, l, v) for t, l, v in _fill("tom_run", rng, energy, bpb)]
             elif energy >= 0.45:
-                hits += [(bar_beats + t, l, v) for t, l, v in _fill("snare_run", rng, energy)]
+                hits += [(bar_beats + t, l, v) for t, l, v in _fill("snare_run", rng, energy, bpb)]
             else:
-                hits += [(bar_beats + t, l, v) for t, l, v in _fill("kick_run", rng, energy)]
+                hits += [(bar_beats + t, l, v) for t, l, v in _fill("kick_run", rng, energy, bpb)]
         if bar == bars - 1 and role in ("prechorus", "build", "verse", "solo"):
             # 段落出口：开镲 + 半拍军鼓，把下一段「顶」进来
-            hits = _open_hat_lift(hits, rng)
-            hits += [(bar_beats + 2.75, "snare", 104)]
+            hits = _open_hat_lift(hits, rng, bpb)
+            hits += [(bar_beats + max(0.0, bpb - 1.25), "snare", 104)]
     # 力度渐强：按小节位置给重音
     out = []
     for t, lane, v in hits:
-        bar = int(t // 4)
-        pos = t - bar * 4.0
+        bar = int(t // bpb)
+        pos = t - bar * bpb
         accent = 6 if abs(pos % 1.0) < 1e-6 else 0
         if lane in ("crash", "open_hat"):
             accent = 0
         grow = 0.0
         if bars >= 8:
-            grow = 6.0 * max(0.0, (t - 4.0 * bars * 0.5) / max(1.0, 4.0 * bars * 0.5))
+            grow = 6.0 * max(0.0, (t - bpb * bars * 0.5) / max(1.0, bpb * bars * 0.5))
         out.append((t, lane, int(max(24, min(127, v + accent + grow)))))
     return _humanize(_apply_swing(out, swing), rng, energy)
 

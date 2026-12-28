@@ -5,17 +5,22 @@
 贝斯跟底鼓、吉他也跟底鼓，低音和节奏才咬得紧。
 """
 
+import hashlib
+import json
 import math
 import random
 import re
+import time
 from pathlib import Path
 
-from . import kit, melody, performance, styles
+from . import abcscore, arrangement as arrangement_mod
+from . import kit, melody, performance, standards, styles
 from .genres import get_genre
 from .harmony import (bass_pitch, cadence_note, plan_progression, power_chord,
                       voice_chords, _pcs)
 from .lyrics import load_lyrics
-from .project import load_project, save_project
+from .project import beats_per_bar, load_project, save_project
+from .roles import canon_role
 from .util import (clamp, ensure_dir, jdump, midi_to_note, note_to_midi,
                    parse_chord, scale_pcs)
 
@@ -36,7 +41,7 @@ ROLE_ORDER = ["intro", "verse", "prechorus", "chorus", "bridge", "solo", "outro"
 
 
 def _role(sec):
-    return str(sec.get("role") or re.sub(r"\d+$", "", str(sec.get("id", "")))).lower()
+    return canon_role(sec.get("role") or re.sub(r"\d+$", "", str(sec.get("id", ""))))
 
 
 def _is_rock(genre):
@@ -50,6 +55,7 @@ def plan_arrangement(project, pack, rng, profile=None):
     key = project["key"]
     brief = " ".join(project.get("modifiers") or [])
     profile = profile or styles.make_profile(project, pack, rng)
+    bpb = beats_per_bar(project)
     drum_set = styles.drums_variant(profile, rng, genre=genre)
     arr = {}
     sections = project["sections"]
@@ -57,27 +63,79 @@ def plan_arrangement(project, pack, rng, profile=None):
         role = _role(sec)
         bars = int(sec["bars"])
         energy = float(sec.get("energy") or 0.6)
+        layers = arrangement_mod.plan_layers(role, energy, genre=genre)
         half_bar = _is_rock(genre) and role in ("chorus", "solo", "prechorus") and bars >= 8
         chords = plan_progression(genre, key, role, bars, rng, half_bar=half_bar,
                                   pack=pack, bpm=project.get("tempo"), energy=energy,
                                   final_section=(idx == len(sections) - 1))
         chords = _vary_chords(chords, key, rng, role, bars, energy)
         drums = kit.section_groove(genre, role, bars, rng, energy, brief, phrase=4,
-                                   variant=drum_set, swing=styles.swing_for(genre))
+                                   variant=drum_set, swing=styles.swing_for(genre),
+                                   beats_per_bar=bpb)
         if role == "intro" and _is_rock(genre):
             # 前奏只要镲片和最后一小节的军鼓滚奏，吉他负责主题
             drums = [(b, l, v) for b, l, v in drums
                      if l in ("crash", "ride", "hat", "open_hat")]
-            drums += [(bars * 4.0 - 4.0 + i * 0.25, "snare", 70 + i * 6) for i in range(12)]
+            drums += [(bars * bpb - 1.0 + i * 0.25, "snare", 70 + i * 6) for i in range(12)]
         arr[sec["id"]] = {
             "role": role, "bars": bars, "energy": energy,
-            "startBar": int(sec["startBar"]),
+            "startBar": int(sec["startBar"]), "bpb": bpb,
             "chords": chords,
             "drums": drums,
             "kickBeats": kit.kick_beats(drums),
             "halfBar": half_bar,
+            "layers": layers,
         }
+    _prechorus_build(arr, sections)
     return arr
+
+
+def _prechorus_build(arr, sections):
+    """pre-chorus 末两小节的 build，以及它顶进副歌时的「让位」。
+
+    * 底鼓密度减半，把空间让给军鼓滚奏；
+    * 军鼓倒数第 2 小节 8 分、最后一小节 16 分，力度 60→110；
+    * 贝斯 / pad 不在这里写音符，只打标记，由各自的轨函数换写法；
+    * 紧接的副歌第 0 拍所有鼓全停，让副歌第一句人声自己砸下来。
+    """
+    for i, sec in enumerate(sections):
+        a = arr.get(sec["id"])
+        if not a or a.get("role") != "prechorus" or int(a.get("bars") or 0) < 2:
+            continue
+        bpb = float(a.get("bpb") or 4.0)
+        start = (int(a["bars"]) - 2) * bpb
+        end = int(a["bars"]) * bpb
+        out = []
+        kick_n = 0
+        for t, lane, vel in a["drums"]:
+            inside = start - 1e-6 <= t < end - 1e-6
+            if inside and lane == "snare":
+                continue  # 旧军鼓全撤，换成下面的滚奏
+            if inside and lane == "kick":
+                if kick_n % 2 == 0:
+                    out.append((t, lane, vel))
+                kick_n += 1
+                continue
+            out.append((t, lane, vel))
+        # 军鼓渐密：8 分（60→78）接 16 分（78→110）
+        for k in range(8):
+            out.append((round(start + k * 0.5, 3), "snare",
+                        int(round(60 + (78 - 60) * k / 7.0))))
+        last_bar = end - bpb
+        for k in range(16):
+            out.append((round(last_bar + k * 0.25, 3), "snare",
+                        int(round(78 + (110 - 78) * k / 15.0))))
+        a["drums"] = sorted(out, key=lambda h: (h[0], h[1]))
+        a["kickBeats"] = kit.kick_beats(a["drums"])
+        a["bassBuild"] = True
+        a["padBuild"] = True
+
+        nxt_sec = sections[i + 1] if i + 1 < len(sections) else None
+        nxt = arr.get(nxt_sec["id"]) if nxt_sec else None
+        if nxt and nxt.get("role") == "chorus":
+            # 只删副歌首小节第 0 个 16 分：底鼓和 crash 一起停
+            nxt["drums"] = [h for h in nxt["drums"] if h[0] >= 0.25 - 1e-6]
+            nxt["kickBeats"] = kit.kick_beats(nxt["drums"])
 
 
 def _vary_chords(chords, key, rng, role, bars, energy):
@@ -108,7 +166,7 @@ def _vary_chords(chords, key, rng, role, bars, energy):
 
 
 def _sec_beats(arr_sec):
-    return arr_sec["bars"] * 4.0
+    return arr_sec["bars"] * float(arr_sec.get("bpb", 4.0))
 
 
 # --------------------------------------------------------------- 鼓
@@ -116,7 +174,7 @@ def _sec_beats(arr_sec):
 def drums_notes(arr, spb):
     out = []
     for sec in arr.values():
-        base = (sec["startBar"] - 1) * 4.0
+        base = (sec["startBar"] - 1) * float(sec.get("bpb", 4.0))
         for beat, lane, vel in sec["drums"]:
             dur = 0.5 if lane in ("crash", "open_hat") else 0.12
             out.append((kit.GM.get(lane, 38), (base + beat) * spb, dur * spb,
@@ -137,8 +195,9 @@ def bass_notes(arr, project, rng, spb):
     rock = _is_rock(project["genre"])
     out = []
     for sec in arr.values():
-        base = (sec["startBar"] - 1) * 4.0
+        base = (sec["startBar"] - 1) * float(sec.get("bpb", 4.0))
         energy = sec["energy"]
+        bpb = float(sec.get("bpb", 4.0))
         chords = sec["chords"]
         total = _sec_beats(sec)
         kicks = set(sec["kickBeats"])
@@ -147,6 +206,9 @@ def bass_notes(arr, project, rng, spb):
             onsets |= {round(b * 0.5, 2) for b in range(int(total * 2))}
         elif energy >= 0.45:
             onsets |= {float(b) for b in range(int(total))}
+        # pre-chorus build：末两小节网格整体换写法，原来的 kick 跟随让位
+        build = bool(sec.get("bassBuild")) and sec.get("role") == "prechorus"
+        build_start = (sec["bars"] - 2) * bpb if build else float("inf")
         # 16 分抢拍：高能量段偶尔在拍点前 1/4 推一下
         if energy >= 0.7:
             for b in sorted(onsets):
@@ -156,9 +218,11 @@ def bass_notes(arr, project, rng, spb):
         for idx, beat in enumerate(events):
             if beat >= total:
                 continue
-            bar = int(beat // 4)
-            local = beat - bar * 4
-            sym = _chord_between(chords, bar, local)
+            if build and beat >= build_start - 1e-6:
+                continue
+            bar = int(beat // bpb)
+            local = beat - bar * bpb
+            sym = _chord_between(chords, bar, local, bpb)
             nxt = events[idx + 1] if idx + 1 < len(events) else total
             seg = max(0.25, min(nxt - beat, 2.0))
             ch = parse_chord(sym, key)
@@ -176,7 +240,7 @@ def bass_notes(arr, project, rng, spb):
 
             # 换和弦前的最后一拍：半音/级进接近下一个根音
             if idx + 1 < len(events) and nxt - beat <= 1.0:
-                next_sym = _chord_between(chords, bar, local + 1.0)
+                next_sym = _chord_between(chords, bar, local + 1.0, bpb)
                 if next_sym != sym:
                     target = bass_pitch(next_sym, key, octave=2)
                     if rng.random() < 0.55:
@@ -185,23 +249,34 @@ def bass_notes(arr, project, rng, spb):
                         vel = 96
 
             # 小节尾半拍过门：五度或高八度，把下一小节推过去
-            if abs(local - 3.5) < 1e-6 and rng.random() < (0.55 if rock else 0.25):
+            if abs(local - (bpb - 0.5)) < 1e-6 and rng.random() < (0.55 if rock else 0.25):
                 pitch = root + rng.choice([7, 12])
                 dur = min(dur, 0.4)
                 vel = 100
-            elif abs(local - 2.5) < 1e-6 and rng.random() < 0.15:
+            elif abs(local - (bpb - 1.5)) < 1e-6 and rng.random() < 0.15:
                 pitch = root + 12
             # 属和弦不落在根音上，避免「每小节都回家」
             if rock and str(sym).upper().startswith("V") and local >= 2.0:
                 pitch += 7
             out.append((int(pitch), (base + beat) * spb, max(0.12, dur) * spb, vel))
+        if build:
+            # 八分上行根→五→八度，两小节力度 80→110，把副歌顶出去
+            for bar in range(int(build_start // bpb), sec["bars"]):
+                sym = _chord_between(chords, bar, 0.0, bpb)
+                root = bass_pitch(sym, key, octave=2)
+                for k in range(8):
+                    beat = bar * bpb + k * 0.5
+                    add = (0, 7, 12, 7)[k % 4]
+                    prog = (beat - build_start) / max(1e-6, total - build_start)
+                    vel = int(round(80 + 30 * prog))
+                    out.append((int(root + add), (base + beat) * spb, 0.42 * spb, vel))
     return out
 
 
-def _chord_between(chord_events, bar, local_beat):
+def _chord_between(chord_events, bar, local_beat, bpb=4.0):
     cur = chord_events[0][2] if chord_events else "I"
     for b, beat, sym in chord_events:
-        if (b * 4 + beat) <= (bar * 4 + local_beat) + 1e-6:
+        if (b * bpb + beat) <= (bar * bpb + local_beat) + 1e-6:
             cur = sym
         else:
             break
@@ -231,7 +306,8 @@ def guitar_rhythm_notes(arr, project, rng, spb, offset_beats=0.0, layer="l", pro
         if role in ("intro",) and rock:
             out += _intro_riff(sec, key, base_spb=spb, rng=rng)
             continue
-        base = (sec["startBar"] - 1) * 4.0
+        base = (sec["startBar"] - 1) * float(sec.get("bpb", 4.0))
+        bpb = float(sec.get("bpb", 4.0))
         energy = sec["energy"]
 
         if role == "outro":
@@ -240,11 +316,11 @@ def guitar_rhythm_notes(arr, project, rng, spb, offset_beats=0.0, layer="l", pro
             for bar in range(bars):
                 if bar < bars - 2:
                     continue
-                sym = _chord_between(sec["chords"], bar, 0.0)
+                sym = _chord_between(sec["chords"], bar, 0.0, bpb)
                 chord = power_chord(sym, key, root_octave=2)
                 last = bar == bars - 1
-                dur = 8.0 if last else 4.0
-                pos = bar * 4
+                dur = 2 * bpb if last else bpb
+                pos = bar * bpb
                 for pitch in chord:
                     out.append((pitch + (12 if last else 0),
                                 (base + pos + offset_beats) * spb,
@@ -264,8 +340,10 @@ def guitar_rhythm_notes(arr, project, rng, spb, offset_beats=0.0, layer="l", pro
         for bar in range(bars):
             hits = styles.strum_bar(pattern_name, rng, bar, bars, energy)
             for local, dur_beats in hits:
-                pos = bar * 4 + local
-                sym = _chord_between(sec["chords"], bar, local)
+                if local >= bpb - 1e-9:
+                    continue
+                pos = bar * bpb + local
+                sym = _chord_between(sec["chords"], bar, local, bpb)
                 chord = power_chord(sym, key, root_octave=2)
                 strong = abs(local % 1.0) < 1e-6
                 if muted:
@@ -289,12 +367,12 @@ def _chorus_total(project):
     return max(1, sum(1 for s in project["sections"] if _role(s) == "chorus"))
 
 
-def _chord_len(chord_events, bar, beat):
+def _chord_len(chord_events, bar, beat, bpb=4.0):
     """这个和弦持续多少拍（跨小节算，慢歌两小节一换才不会被截断）。"""
-    cur = bar * 4.0 + beat
-    nxt = 16.0
+    cur = bar * bpb + beat
+    nxt = 4.0 * bpb
     for b, bt, _sym in chord_events:
-        pos = b * 4.0 + bt
+        pos = b * bpb + bt
         if pos > cur + 1e-6:
             nxt = pos - cur
             break
@@ -304,20 +382,23 @@ def _chord_len(chord_events, bar, beat):
 def _intro_riff(sec, key, base_spb, rng):
     """前奏主题：一首歌的「记忆点」往往在这里先出现，所以用 8 分 + 留白。"""
     out = []
-    base = (sec["startBar"] - 1) * 4.0
+    base = (sec["startBar"] - 1) * float(sec.get("bpb", 4.0))
+    bpb = float(sec.get("bpb", 4.0))
     scale = _scale_pitches(key, note_to_midi("E3") - 7, note_to_midi("E5"))
     bars = sec["bars"]
     for bar in range(bars):
-        sym = _chord_between(sec["chords"], bar, 0.0)
+        sym = _chord_between(sec["chords"], bar, 0.0, bpb)
         chord = power_chord(sym, key, root_octave=2)
         motif = [(0.0, 0.5), (0.5, 0.5), (1.5, 0.5), (2.0, 0.5), (3.0, 0.5), (3.5, 0.5)]
         last_bar = bar >= bars - 2
         if last_bar:
-            motif = [(i * 0.25, 0.22) for i in range(16)]
+            motif = [(i * 0.25, 0.22) for i in range(int(bpb * 4))]
         for local, dur in motif:
+            if local >= bpb - 1e-9:
+                continue
             vel = 100 if abs(local % 1.0) < 1e-6 else 88
             for pitch in chord:
-                out.append((pitch, (base + bar * 4 + local) * base_spb, dur * base_spb, vel))
+                out.append((pitch, (base + bar * bpb + local) * base_spb, dur * base_spb, vel))
     return out
 
 
@@ -340,15 +421,17 @@ def guitar_lead_notes(arr, project, rng, spb):
             out += _pc_lick(sec, key, rng, spb)
         elif role == "outro":
             bars = sec["bars"]
-            base = (sec["startBar"] - 1) * 4.0
-            sym = _chord_between(sec["chords"], bars - 1, 0.0)
+            bpb = float(sec.get("bpb", 4.0))
+            base = (sec["startBar"] - 1) * bpb
+            sym = _chord_between(sec["chords"], bars - 1, 0.0, bpb)
             tone = _chord_tone_at(sym, key, note_to_midi("E5"))
-            out.append((tone, (base + (bars - 1) * 4) * spb, 6.0 * spb, 104))
+            out.append((tone, (base + (bars - 1) * bpb) * spb, 1.5 * bpb * spb, 104))
     return out
 
 
 def _solo_notes(sec, key, rng, spb):
-    base = (sec["startBar"] - 1) * 4.0
+    bpb = float(sec.get("bpb", 4.0))
+    base = (sec["startBar"] - 1) * bpb
     scale = _scale_pitches(key, note_to_midi("A3"), note_to_midi("E6"))
     pent = [p for p in scale if (p % 12) in
             {(key["pc"] + i) % 12 for i in ([0, 3, 5, 7, 10] if key["mode"] == "minor"
@@ -358,7 +441,7 @@ def _solo_notes(sec, key, rng, spb):
     idx = len(pool) // 2
     out = []
     for bar in range(bars):
-        sym = _chord_between(sec["chords"], bar, 0.0)
+        sym = _chord_between(sec["chords"], bar, 0.0, bpb)
         phase = bar % 4
         if phase in (0, 1):
             steps, direction = [0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75,
@@ -369,6 +452,8 @@ def _solo_notes(sec, key, rng, spb):
             steps, direction = [0.0, 0.5, 1.0, 1.5, 2.0, 2.25, 2.5, 2.75,
                                 3.0, 3.25, 3.5, 3.75], -1
         for k, local in enumerate(steps):
+            if local >= bpb - 1e-9:
+                continue
             if direction == 0:
                 idx = min(range(len(pool)), key=lambda i: abs(pool[i] - note_to_midi("E5")))
                 dur = 2.0 if k == 0 else 1.2
@@ -383,46 +468,51 @@ def _solo_notes(sec, key, rng, spb):
                 idx = min(range(len(pool)), key=lambda i: abs(pool[i] - midi))
                 pitch = pool[idx]
             vel = int(clamp(100 + rng.randint(-6, 8), 60, 120))
-            out.append((pitch, (base + bar * 4 + local) * spb, dur * spb, vel))
+            out.append((pitch, (base + bar * bpb + local) * spb, dur * spb, vel))
     return out
 
 
 def _hook_notes(sec, key, rng, spb):
     """副歌上空的一条长音吉他线：两三拍一个音，落在和弦音上，和人声错开呼吸。"""
-    base = (sec["startBar"] - 1) * 4.0
+    bpb = float(sec.get("bpb", 4.0))
+    base = (sec["startBar"] - 1) * bpb
     out = []
     prev = note_to_midi("G4")
     for bar in range(sec["bars"]):
-        for beat in (0.0, 2.0):
-            sym = _chord_between(sec["chords"], bar, beat)
+        for beat in (0.0, min(2.0, bpb - 1.0)):
+            if beat >= bpb:
+                continue
+            sym = _chord_between(sec["chords"], bar, beat, bpb)
             target = _chord_tone_at(sym, key, prev + rng.choice([-2, 2, 3, -3, 0]))
             target = int(clamp(target, note_to_midi("F4"), note_to_midi("A5")))
-            dur = 2.0 if beat == 0.0 else 1.6
-            out.append((target, (base + bar * 4 + beat) * spb, dur * spb,
+            dur = min(2.0, bpb - beat) if beat == 0.0 else min(1.6, bpb - beat)
+            out.append((target, (base + bar * bpb + beat) * spb, dur * spb,
                         int(clamp(96 + rng.randint(-6, 6), 60, 118))))
             prev = target
         # 每两小节尾巴加一个 8 分小尾巴，避免长音太呆
         if bar % 2 == 1:
-            sym = _chord_between(sec["chords"], bar, 3.5)
+            tail = max(0.0, bpb - 0.5)
+            sym = _chord_between(sec["chords"], bar, tail, bpb)
             out.append((_chord_tone_at(sym, key, prev + 4),
-                        (base + bar * 4 + 3.5) * spb, 0.4 * spb, 92))
+                        (base + bar * bpb + tail) * spb, 0.4 * spb, 92))
     return out
 
 
 def _pc_lick(sec, key, rng, spb):
     """预副歌最后两小节：16 分上行推上去，交给副歌。"""
-    base = (sec["startBar"] - 1) * 4.0
+    bpb = float(sec.get("bpb", 4.0))
+    base = (sec["startBar"] - 1) * bpb
     scale = _scale_pitches(key, note_to_midi("B3"), note_to_midi("A5"))
     start_bar = max(0, sec["bars"] - 2)
     out = []
     idx = len(scale) // 3
     for bar in range(start_bar, sec["bars"]):
-        for k in range(16):
+        for k in range(int(bpb * 4)):
             local = k * 0.25
             idx = int(clamp(idx + (1 if k % 2 == 0 else rng.choice([0, 1])),
                             0, len(scale) - 1))
             vel = int(clamp(78 + k * 2.4, 60, 122))
-            out.append((scale[idx], (base + bar * 4 + local) * spb, 0.22 * spb, vel))
+            out.append((scale[idx], (base + bar * bpb + local) * spb, 0.22 * spb, vel))
     return out
 
 
@@ -457,7 +547,8 @@ def keys_notes(arr, project, rng, spb, profile=None):
             continue
         if style == "none":
             continue
-        base = (sec["startBar"] - 1) * 4.0
+        base = (sec["startBar"] - 1) * float(sec.get("bpb", 4.0))
+        bpb = float(sec.get("bpb", 4.0))
         events = sec["chords"]
         symbols = [sym for _bar, _b, sym in events]
         voiced = voice_chords(symbols, key, lo=52, hi=76, center=62)
@@ -470,7 +561,7 @@ def keys_notes(arr, project, rng, spb, profile=None):
                 # 半小节换和弦时后半拍也要铺；低能量主歌保持整小节一块
                 if beat > 0 and sec["energy"] < 0.7:
                     continue
-                limit = 4.0 - beat
+                limit = bpb - beat
                 for b2, bt2, _s in events:
                     if b2 == bar and bt2 > beat + 1e-6:
                         limit = min(limit, bt2 - beat)
@@ -481,7 +572,7 @@ def keys_notes(arr, project, rng, spb, profile=None):
                                                          sec["energy"]):
                     if local >= limit - 1e-6:
                         continue
-                    out.append((pitch, (base + bar * 4 + beat + local) * spb,
+                    out.append((pitch, (base + bar * bpb + beat + local) * spb,
                                 min(dur, limit - local) * spb, vel))
     return out
 
@@ -494,21 +585,42 @@ def pad_notes(arr, project, rng, spb, profile=None):
     for sec in arr.values():
         if sec["energy"] < 0.5 and sec["role"] not in ("intro", "bridge"):
             continue
-        base = (sec["startBar"] - 1) * 4.0
+        bpb = float(sec.get("bpb", 4.0))
+        base = (sec["startBar"] - 1) * bpb
+        pad_build = bool(sec.get("padBuild")) and sec.get("role") == "prechorus"
+        build_bar = max(0, int(sec["bars"]) - 2) if pad_build else int(sec["bars"])
         symbols = [sym for _bar, _b, sym in sec["chords"]]
         lo, hi, center = (48, 84, 66) if open_voicing else (55, 81, 66)
         voiced = voice_chords(symbols, key, lo=lo, hi=hi, center=center)
         for (bar, beat, sym), notes in zip(sec["chords"], voiced):
             if sec["energy"] < 0.68 and beat > 0:
                 continue
-            dur = min(_chord_len(sec["chords"], bar, beat), 8.0)
+            if pad_build and bar >= build_bar:
+                continue  # 末两小节换成下面的整块长音
+            dur = min(_chord_len(sec["chords"], bar, beat, bpb), 2.0 * bpb)
             picks = notes[:3] if not open_voicing else notes[::2][:4]
             for pitch in picks:
-                out.append((pitch, (base + bar * 4 + beat) * spb, dur * spb, 60))
+                out.append((pitch, (base + bar * bpb + beat) * spb, dur * spb, 60))
             # 交替小节在中间补一次弱起，pad 才有「呼吸」而不是一条直线
             if bar % 2 == 1 and sec["energy"] >= 0.7 and beat == 0:
+                mid = max(0.0, bpb - 1.0)
                 for pitch in picks[:2]:
-                    out.append((pitch, (base + bar * 4 + 2.0) * spb, 1.9 * spb, 48))
+                    out.append((pitch, (base + bar * bpb + mid) * spb,
+                                min(1.9, bpb - mid) * spb, 48))
+        if pad_build:
+            # pre-chorus build：每小节一块长音铺满，不要切分、不要呼吸
+            by_bar = {}
+            for (bar, beat, _sym), notes in zip(sec["chords"], voiced):
+                if bar not in by_bar and beat < 1e-6:
+                    by_bar[bar] = notes
+            for bar in range(build_bar, int(sec["bars"])):
+                notes = by_bar.get(bar) or (voiced[-1] if voiced else [])
+                if not notes:
+                    continue
+                picks = notes[:3] if not open_voicing else notes[::2][:4]
+                dur = min((int(sec["bars"]) - bar) * bpb, 2.0 * bpb)
+                for pitch in picks:
+                    out.append((pitch, (base + bar * bpb) * spb, dur * spb, 64))
     return out
 
 
@@ -568,19 +680,129 @@ def _write_midi(path, bpm, inst_name, notes, is_drum=False, program=0):
     return len(notes)
 
 
-def compose(project_path, seed=None, track=None):
+def _norm_keep(keep):
+    """keep 段级保留：段 id 或角色名（verse/chorus...）；字符串可用逗号/空格分隔。"""
+    if not keep:
+        return []
+    if isinstance(keep, str):
+        keep = re.split(r"[\s,，]+", keep.strip())
+    out = []
+    for x in keep or []:
+        x = str(x).strip()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def _read_midi_notes(path):
+    """读回 midi/*.mid 为 compose 内部音符格式 [(pitch, start, dur, vel)]。"""
+    import pretty_midi
+    pm = pretty_midi.PrettyMIDI(str(path))
+    res = []
+    for inst in pm.instruments:
+        for n in inst.notes:
+            res.append((int(n.pitch), float(n.start), float(n.end - n.start), int(n.velocity)))
+    res.sort(key=lambda n: n[1])
+    return res
+
+
+def compose(project_path, seed=None, track=None, keep=None):
     project = load_project(project_path)
     base = Path(project_path)
     if base.is_file():
         base = base.parent
+    keep_raw = _norm_keep(keep)
+    keep_ids = []
+    keep_ranges = []
+    old_track_notes = {}
+    old_vocal_meta = []
+    prev_take = None
+    if keep_raw:
+        if project.get("score"):
+            raise ValueError("keep 段级保留只用于自动编曲；工程当前写入了 ABC 乐谱（music_score），"
+                             "请在乐谱里改或先 music_score action=clear 再重编")
+        takes = project.get("takes") or []
+        prev_take = takes[-1] if takes else None
+        ids = [s["id"] for s in project["sections"]]
+        roles = {s["id"]: s.get("role") for s in project["sections"]}
+        for k in keep_raw:
+            if k in ids:
+                if k not in keep_ids:
+                    keep_ids.append(k)
+            else:
+                matched = [sid for sid in ids if roles.get(sid) == k]
+                if not matched:
+                    raise ValueError(f"keep 里的段 {k!r} 不存在（可用段落 id：{', '.join(ids)}，"
+                                     f"或写角色名如 verse/chorus）")
+                for m in matched:
+                    if m not in keep_ids:
+                        keep_ids.append(m)
+        spb0 = 60.0 / float(project["tempo"])
+        bpb0 = beats_per_bar(project)
+        for sec in project["sections"]:
+            if sec["id"] not in keep_ids:
+                continue
+            r0 = (float(sec["startBar"]) - 1) * bpb0 * spb0
+            r1 = r0 + float(sec["bars"]) * bpb0 * spb0
+            keep_ranges.append((r0, r1))
+            if prev_take is not None:
+                if (prev_take.get("tempo") != project.get("tempo")
+                        or prev_take.get("meter") != project.get("meter")
+                        or prev_take.get("key") != project.get("key")):
+                    raise ValueError("keep 要求 tempo / meter / key 与上一次编曲一致：保留段的音符是按旧时间轴/调性写的，"
+                                     "改了速度、拍号或调性会让它们与新编曲错位或冲突。请恢复这些字段，或去掉 keep 全量重编")
+                ps = next((x for x in prev_take.get("sections") or [] if x.get("id") == sec["id"]), None)
+                if ps is None or ps.get("startBar") != sec["startBar"] or ps.get("bars") != sec["bars"]:
+                    raise ValueError(f"keep 的段 {sec['id']} 的位置/小节数和上一次编曲不同；"
+                                     "先去掉 keep 全量重编一次，再对稳定后的段落做保留")
+        midi_dir = base / "midi"
+        if midi_dir.exists():
+            for fp in sorted(midi_dir.glob("*.mid")):
+                ns = _read_midi_notes(fp)
+                if ns:
+                    old_track_notes[fp.stem] = ns
+        if not old_track_notes:
+            raise ValueError("keep 找不到上一版编曲的音符（midi/*.mid 为空）；请先运行一次 music_compose 全量编曲")
+        vp = base / "analysis" / "vocal-align.json"
+        if vp.exists():
+            try:
+                old_vocal_meta = json.loads(vp.read_text(encoding="utf-8")).get("notes") or []
+            except Exception:
+                old_vocal_meta = []
     pack = get_genre(project["genre"])
-    rng = random.Random(int(seed or project.get("seed") or 1))
+    master_seed = int(seed or project.get("seed") or 1)
+
+    def rng_for(label):
+        """按「用途标签」派生独立随机流（rng 隔离）。
+
+        以前所有轨共用一条 rng：改一个轨的参数、或人声多抽一次随机数，
+        后面所有乐器的随机序列都会跟着漂移，A/B 对比与多 pass refine 都不可复用。
+        现在每个用途从同一个 master_seed 用 sha256 派生自己的 Random：
+        同一 master_seed 结果完全可复现；不同用途互不消耗对方的随机序列。
+        """
+        h = hashlib.sha256(f"{master_seed}:{label}".encode("utf-8")).digest()
+        return random.Random(int.from_bytes(h[:8], "big"))
+
     bpm = float(project["tempo"])
     spb = 60.0 / bpm
     lyrics = load_lyrics(base)
-    profile = styles.make_profile(project, pack, rng)
+    profile = styles.make_profile(project, pack, rng_for("profile"))
 
-    arr = plan_arrangement(project, pack, rng, profile=profile)
+    arr = plan_arrangement(project, pack, rng_for("arrange"), profile=profile)
+    # 总谱 plan.yaml 里写死的段落和弦（project.planChords）优先于自动和声进行；
+    # AI 自动编曲仍可在此基础上补 B 段/结尾，ABC 乐谱（若存在）再覆盖一层。
+    overrides = project.get("planChords") or {}
+    for sid, chs in overrides.items():
+        if sid in arr and chs:
+            arr[sid]["chords"] = [(int(c["bar"]), float(c["beat"]), c["chord"])
+                                  for c in chs]
+    # 符号链：工程里写回了一份 ABC 乐谱（music_score apply）时，和弦与主旋律
+    # 以乐谱为准——先定谱，再让伴奏、人声跟着谱走。乐谱缺失/损坏直接报错，不静默回退。
+    score = abcscore.active_score(project, base)
+    abc_chords_applied = 0
+    score_warnings = []
+    if score is not None:
+        abc_chords_applied = abcscore.apply_chords_to_arr(project, arr, score)
     # 把编排写回 project：mix 需要知道段落和能量，调试时也能直接看
     for sec in project["sections"]:
         a = arr.get(sec["id"]) or {}
@@ -592,42 +814,97 @@ def compose(project_path, seed=None, track=None):
     genre = project["genre"]
     tracks = {}
     tracks["drums"] = drums_notes(arr, spb)
-    tracks["bass"] = bass_notes(arr, project, rng, spb)
+    tracks["bass"] = bass_notes(arr, project, rng_for("bass"), spb)
 
     if _is_rock(genre):
-        tracks["gtr_rhythm_l"] = guitar_rhythm_notes(arr, project, rng, spb, layer="l",
+        tracks["gtr_rhythm_l"] = guitar_rhythm_notes(arr, project, rng_for("gtr_rhythm_l"), spb, layer="l",
                                                     profile=profile)
-        tracks["gtr_rhythm_r"] = guitar_rhythm_notes(arr, project, rng, spb,
+        tracks["gtr_rhythm_r"] = guitar_rhythm_notes(arr, project, rng_for("gtr_rhythm_r"), spb,
                                                     offset_beats=0.0, layer="r",
                                                     profile=profile)
-        lead = guitar_lead_notes(arr, project, rng, spb)
+        lead = guitar_lead_notes(arr, project, rng_for("gtr_lead"), spb)
         if lead:
             tracks["gtr_lead"] = lead
-        tracks["keys"] = keys_notes(arr, project, rng, spb, profile=profile)
-        tracks["pad"] = pad_notes(arr, project, rng, spb, profile=profile)
+        tracks["keys"] = keys_notes(arr, project, rng_for("keys"), spb, profile=profile)
+        tracks["pad"] = pad_notes(arr, project, rng_for("pad"), spb, profile=profile)
     else:
-        tracks["guitar"] = guitar_rhythm_notes(arr, project, rng, spb, layer="l",
+        tracks["guitar"] = guitar_rhythm_notes(arr, project, rng_for("gtr_rhythm_l"), spb, layer="l",
                                                profile=profile)
         tracks["gtr_rhythm_l"] = tracks.pop("guitar")
-        tracks["keys"] = keys_notes(arr, project, rng, spb, profile=profile)
-        tracks["pad"] = pad_notes(arr, project, rng, spb, profile=profile)
+        tracks["keys"] = keys_notes(arr, project, rng_for("keys"), spb, profile=profile)
+        tracks["pad"] = pad_notes(arr, project, rng_for("pad"), spb, profile=profile)
         if any(s["energy"] >= 0.8 for s in arr.values()):
-            tracks["lead"] = _synth_lead_notes(arr, project, rng, spb)
+            tracks["lead"] = _synth_lead_notes(arr, project, rng_for("lead"), spb)
 
-    vocal_notes, vocal_meta, harm_notes, harm_meta = melody.write_vocal(project, lyrics, arr, rng,
-                                                                       base=base)
+    if score is not None:
+        vocal_notes, vocal_meta, harm_notes, harm_meta = abcscore.vocal_from_abc(project, score, lyrics)
+        score_warnings = list(score.get("warnings") or []) + list(score.get("_vocalWarnings") or [])
+        if not vocal_notes:
+            score_warnings.append("ABC 乐谱里没有旋律音符：只按和弦标记编伴奏")
+    else:
+        vocal_notes, vocal_meta, harm_notes, harm_meta = melody.write_vocal(project, lyrics, arr, rng_for("vocal"),
+                                                                           base=base)
     if vocal_notes:
         tracks["vocal"] = vocal_notes
 
     # 演奏真实感：力度层级 + 乐句拱形 + 轨道时间偏移；鼓在 kit 里已处理
     swing = float(profile.get("swing") or 0.0)
-    tracks = performance.apply(tracks, arr, project, spb, rng, swing=swing)
+    tracks = performance.apply(tracks, arr, project, spb, rng_for("performance"), swing=swing)
+
+    # 编曲分层：先按软策略删掉违规主奏音符，再出轨道表和 MIDI。
+    # 顺序不能反——_track_table 按过滤后的 tracks 出表，否则会写一条空轨。
+    tracks, removed = arrangement_mod.apply_policy(tracks, arr, strict="soft", spb=spb)
+    # 第二道：按段落编制表真撤层（policy 只管主奏）。标准要「每次生效」，
+    # 靠的就是这一步——只写分层表不撤音符，层数永远停在「全开」。
+    tracks, cut_layers = arrangement_mod.apply_layers(tracks, arr, spb=spb)
+    for tid, secs in cut_layers.items():
+        removed.setdefault(tid, []).extend(s for s in secs
+                                           if s not in removed.get(tid, []))
+    # 段级保留（retake）：keep 段的时间范围内用上一版 MIDI 的音符原样替换，
+    # 其余段落用新编曲；人声对位元数据同步按时间合并。放在分层之后、标准审计之前，
+    # 这样 arrangementAudit 和 standards 量到的是合并后的真实谱面。
+    retake_info = None
+    if keep_raw:
+        def _in_keep(t):
+            return any(a - 1e-3 <= float(t) < b - 1e-3 for a, b in keep_ranges)
+
+        kept_counts = {}
+        merged_tracks = {}
+        all_ids = list(dict.fromkeys(list(tracks.keys()) + list(old_track_notes.keys())))
+        for tid in all_ids:
+            new_ns = tracks.get(tid) or []
+            old_ns = old_track_notes.get(tid) or []
+            kept_ns = [n for n in old_ns if _in_keep(n[1])]
+            regen_ns = [n for n in new_ns if not _in_keep(n[1])]
+            merged_ns = sorted(regen_ns + kept_ns, key=lambda n: n[1])
+            if merged_ns:
+                merged_tracks[tid] = merged_ns
+            if kept_ns:
+                kept_counts[tid] = len(kept_ns)
+        if old_vocal_meta and "vocal" in merged_tracks:
+            kept_meta = [m for m in old_vocal_meta
+                         if m.get("section") in keep_ids or _in_keep(m.get("start", -1))]
+            new_meta = [m for m in vocal_meta if not _in_keep(m.get("start", -1))]
+            vocal_meta = sorted(kept_meta + new_meta, key=lambda m: float(m.get("start") or 0))
+        tracks = merged_tracks
+        retake_info = {"keep": keep_ids,
+                       "ranges": [(round(a, 3), round(b, 3)) for a, b in keep_ranges],
+                       "keptNotes": kept_counts}
+    audit = arrangement_mod.layer_audit(tracks, arr, spb=spb)
+    jdump(base / "analysis" / "arrangement-audit.json", audit)
+    project["arrangementAudit"] = audit
+
+    # 编曲/作词出厂标准：量 layer_audit 之后的真实谱面，报告给返回值与 music_gate。
+    # 分层策略本身在 arrangement.plan_layers，标准只判「够不够、像不像」。
+    standard = standards.report(project, tracks, (lyrics or {}).get("text"))
+    project["standard"] = standard
 
     # 轨道表：让 render/mix 知道每个轨怎么处理、多大电平
     project["tracks"] = _track_table(project, tracks)
     project["arrangement"] = {sid: {"role": a["role"], "bars": a["bars"],
                                     "energy": a["energy"],
-                                    "chords": [list(c) for c in a["chords"]]}
+                                    "chords": [list(c) for c in a["chords"]],
+                                    "layers": list(a.get("layers") or [])}
                               for sid, a in arr.items()}
     project.setdefault("vocal", {}).setdefault("autoHarmony", True)
     project["profile"] = {"archetype": profile.get("archetype"),
@@ -680,15 +957,39 @@ def compose(project_path, seed=None, track=None):
             written["vocal-harmony"]["harmonyError"] = str(exc)
 
     project.setdefault("renders", {})["current"] = "render-v1"
+    # 编曲历史（takes）：记录本次的 seed / 保留段 / 速度调性段落签名，供下一次 keep 校验与追溯。
+    take_no = int(project.get("takeCounter") or 0) + 1
+    project["takeCounter"] = take_no
+    takes = project.setdefault("takes", [])
+    takes.append({"id": f"take-{take_no:04d}", "at": int(time.time()),
+                  "seed": int(seed or project.get("seed") or 1), "keep": keep_ids,
+                  "keptNotes": (retake_info or {}).get("keptNotes"),
+                  "tempo": project.get("tempo"), "meter": project.get("meter"),
+                  "key": project.get("key"),
+                  "sections": [{"id": s["id"], "role": s.get("role"),
+                                "startBar": s.get("startBar"), "bars": s.get("bars")}
+                               for s in project["sections"]]})
+    project["takes"] = takes[-20:]
     save_project(base, project)
-    duration = sum(int(s["bars"]) for s in project["sections"]) * 4 * spb
-    return {"ok": True, "project": str(base), "written": written,
+    duration = sum(int(s["bars"]) for s in project["sections"]) * beats_per_bar(project) * spb
+    result = {"ok": True, "project": str(base), "written": written,
             "durationSec": round(duration, 2), "vocalNotes": len(vocal_meta),
             "harmonyNotes": (written.get("vocal-harmony") or {}).get("notes", 0),
+            "arrangementAudit": {"issues": len(audit["issues"]), "removed": removed},
+            "standard": standard,
+            "score": ({"mode": "abc", "file": score.get("file"),
+                       "notes": len(score.get("notes") or []),
+                       "chords": len(score.get("chords") or []),
+                       "chordsApplied": abc_chords_applied,
+                       "warnings": score_warnings}
+                      if score is not None else {"mode": "auto"}),
             "style": {"archetype": profile.get("archetype"),
                       "drums": profile.get("drums"),
                       "keys": profile.get("keysDefault"),
                       "chorusStrum": profile.get("strum", {}).get("chorus")}}
+    if retake_info is not None:
+        result["keep"] = retake_info
+    return result
 
 
 def _track_table(project, tracks):
@@ -704,6 +1005,9 @@ def _track_table(project, tracks):
         "vocal-harmony": (-7.5, 0.0),
     }
     for tid in tracks:
+        if not tracks.get(tid):
+            # 被 apply_policy 删空的轨道不再进表，不然 render 会去找不存在的 midi
+            continue
         g, p = defaults.get(tid, (-8.0, 0.0))
         table.append({"id": tid, "midi": f"midi/{tid}.mid", "fx": FX.get(tid, "generic"),
                       "gainDb": g, "pan": p,
@@ -722,14 +1026,15 @@ def _synth_lead_notes(arr, project, rng, spb):
     for sec in arr.values():
         if sec["energy"] < 0.8:
             continue
-        base = (sec["startBar"] - 1) * 4.0
+        base = (sec["startBar"] - 1) * float(sec.get("bpb", 4.0))
+        bpb = float(sec.get("bpb", 4.0))
         scale = _scale_pitches(key, note_to_midi("C4"), note_to_midi("C6"))
         idx = len(scale) // 2
         for bar in range(sec["bars"]):
-            for k in range(8):
+            for k in range(int(bpb * 2)):
                 local = k * 0.5
                 if rng.random() < 0.2:
                     continue
                 idx = int(clamp(idx + rng.choice([-2, -1, 1, 2]), 0, len(scale) - 1))
-                out.append((scale[idx], (base + bar * 4 + local) * spb, 0.4 * spb, 96))
+                out.append((scale[idx], (base + bar * bpb + local) * spb, 0.4 * spb, 96))
     return out
